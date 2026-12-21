@@ -6,6 +6,7 @@ the photos are dots at their colour, the tree's boxes are drawn over them,
 and the stages of KDTree.query() play out step by step (via KDTree.trace).
 """
 
+import math
 import shutil
 from pathlib import Path
 
@@ -453,6 +454,85 @@ class SearchScene:
         # Right: what's happening now.
         for j, line in enumerate(wrap(d, s["caption"], font(20), PLOT)[:3]):
             d.text((PLOT_X, PLOT_Y + PLOT + 24 + j * 23), line, font=font(20), fill=TEXT)
+        return im
+
+
+def smoother(t):
+    return t * t * t * (t * (6 * t - 15) + 10)
+
+
+def cell_point(picture_xy, height, width, cell):
+    """A point in picture pixels -> the centre of the grid cell it falls in,
+    in cell units (for MosaicView)."""
+    rows, cols = height // cell, width // cell
+    top, left = (height - rows * cell) // 2, (width - cols * cell) // 2
+    c = min(cols - 1, max(0, int((picture_xy[0] - left) // cell)))
+    r = min(rows - 1, max(0, int((picture_xy[1] - top) // cell)))
+    return c + 0.5, r + 0.5
+
+
+class ZoomScene:
+    """Scene 2: fly into the mosaic and back out, drawn by MosaicView.
+
+    targets: [(label, (x, y) in cells), ...] to dive into, in order.
+    end_fill: how much of the frame height one photo fills at the bottom.
+    """
+
+    def __init__(self, view, targets, end_fill=0.72, dive=7.0, back=4.5, hold=2.0):
+        self.view = view
+        self.targets = targets
+        self.z0 = view.fit_zoom(W, H)
+        self.z1 = end_fill * H
+        self.home = (view.cols / 2, view.rows / 2)
+        self.timing = dict(dive=dive, back=back, hold=hold)
+
+    def dive_path(self, target, secs):
+        """Camera positions from the whole picture down to one photo."""
+        n = seconds(secs)
+        (hx, hy), (tx, ty) = self.home, target
+        ox, oy = (hx - tx) * self.z0, (hy - ty) * self.z0      # target's screen offset at start
+        path = []
+        for f in range(n):
+            e = smoother(f / (n - 1))
+            zoom = math.exp(math.log(self.z0) + (math.log(self.z1) - math.log(self.z0)) * e)
+            path.append((tx + ox * (1 - e) / zoom, ty + oy * (1 - e) / zoom, zoom))
+        return path
+
+    def states(self):
+        hx, hy = self.home
+        t = self.timing
+        for _ in range(seconds(1.5)):
+            yield dict(cx=hx, cy=hy, zoom=self.z0, label="")
+        for i, (label, target) in enumerate(self.targets):
+            down = self.dive_path(target, t["dive"])
+            for cx, cy, zoom in down:
+                yield dict(cx=cx, cy=cy, zoom=zoom, label=label)
+            for _ in range(seconds(t["hold"])):
+                yield dict(cx=down[-1][0], cy=down[-1][1], zoom=down[-1][2], label=label)
+            if i < len(self.targets) - 1:
+                for cx, cy, zoom in reversed(self.dive_path(target, t["back"])):
+                    yield dict(cx=cx, cy=cy, zoom=zoom, label="")
+                for _ in range(seconds(1.0)):
+                    yield dict(cx=hx, cy=hy, zoom=self.z0, label="")
+
+    def render(self, s):
+        im, info = self.view.render(s["cx"], s["cy"], s["zoom"], W, H)
+        self.last_info = info
+        d = ImageDraw.Draw(im)
+        fw, fh = self.view.full_size
+        small = dict(font=font(15), stroke_width=2, stroke_fill=(0, 0, 0))
+        d.text((16, 12), f"Tessera  |  {self.view.cols} x {self.view.rows} = "
+               f"{self.view.cols * self.view.rows:,} photos  |  at full size {fw:,} x {fh:,} px "
+               f"({fw * fh / 1e9:.2f} gigapixels), never built", fill=(225, 225, 225), **small)
+        if s["label"]:
+            d.text((16, 34), f"into {s['label']}", fill=(225, 225, 225), **small)
+        zoom = s["zoom"]
+        line = (f"zoom {zoom / self.z0:,.1f}x   one photo = {zoom:,.0f} px   "
+                f"tiles drawn {info['tiles']:,}   from {info['level']} px copies")
+        if zoom > self.view.full:
+            line += f"   (photo enlarged {zoom / self.view.full:.1f}x past its {self.view.full} px)"
+        d.text((16, H - 30), line, fill=(225, 225, 225), **small)
+        d.text((W - 16, H - 30), COPYRIGHT, fill=(170, 170, 170), anchor="ra", **small)
         return im
 
 

@@ -103,6 +103,26 @@ def pick_spread(candidates, radius, dists=None, slack=None):
     return choice, fallbacks
 
 
+TREE_FROM = 600      # with search="auto", use the k-d tree from this many tiles up
+                     # (measured crossover: brute wins below ~400 tiles, tree above ~800)
+
+
+def choose_tiles(cell_colors, tile_colors, near=32, spread=3, slack=10, search="auto"):
+    """The whole matching step: find each cell's `near` closest tiles, then
+    pick one per cell with the spread rule. slack=None never breaks the rule.
+    Returns (choice, fallbacks, search used)."""
+    if search == "auto":
+        search = "tree" if len(tile_colors) >= TREE_FROM else "brute"
+    k = 1 if spread == 0 else near
+    if search == "tree":
+        from .kdtree import KDTree
+        candidates, dists = KDTree(tile_colors).query(cell_colors, k)
+    else:
+        candidates, dists = k_nearest_brute(cell_colors, tile_colors, k)
+    choice, fallbacks = pick_spread(candidates, spread, dists, slack)
+    return choice, fallbacks, search
+
+
 def near_repeats(choice, radius):
     """How many cells share their tile with another cell within `radius`."""
     rows, cols = choice.shape

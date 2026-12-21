@@ -11,13 +11,16 @@ from PIL import Image
 
 from . import COPYRIGHT, __version__
 from .grid import cell_averages, cell_size_for, paint_cells
-from .frames import FPS, H, W, SearchScene, cell_label, pick_cells, write_frames
+from .frames import (FPS, H, W, SearchScene, ZoomScene, cell_label, cell_point, pick_cells,
+                     write_frames)
+from .grid import cell_box
+from .viewport import MosaicView
 from .kdtree import KDTree
 from .layout import side_by_side
 from .look import style_tiles
 from .race import race
-from .mosaic import (assemble, color_error, k_nearest_brute, match_brute,
-                     near_repeats, pick_spread)
+from .mosaic import (TREE_FROM, assemble, choose_tiles, color_error, k_nearest_brute,
+                     match_brute, near_repeats, pick_spread)
 from .tiles import (FAMILY_ORDER, color_order, contact_sheet, family_counts,
                     load_tiles, tileset_from_images)
 
@@ -60,10 +63,6 @@ def cmd_index(args):
         n = counts[name]
         print(f"  {name:<7}{n:>4}  {'#' * round(60 * n / len(tiles))}")
     return 0
-
-
-TREE_FROM = 600      # with --search auto, use the k-d tree from this many tiles up
-                     # (measured crossover: brute wins below ~400 tiles, tree above ~800)
 
 
 def cmd_race(args):
@@ -112,18 +111,10 @@ def cmd_mosaic(args):
     colors = cell_averages(pixels, cell)
 
     rows, cols = colors.shape[:2]
-    search = args.search
-    if search == "auto":
-        search = "tree" if len(tiles) >= TREE_FROM else "brute"
-    k = 1 if args.spread == 0 else args.near
-    t0 = time.perf_counter()
-    if search == "tree":
-        candidates, dists = KDTree(tiles.colors).query(colors, k)
-    else:
-        candidates, dists = k_nearest_brute(colors, tiles.colors, k)
-    t1 = time.perf_counter()
     slack = None if args.slack < 0 else args.slack
-    choice, fallbacks = pick_spread(candidates, args.spread, dists, slack)
+    t0 = time.perf_counter()
+    choice, fallbacks, search = choose_tiles(colors, tiles.colors, args.near, args.spread,
+                                             slack, args.search)
     t2 = time.perf_counter()
     how = ("closest only" if args.spread == 0
            else f"closest {args.near}, no repeat within {args.spread} cells"
@@ -139,8 +130,7 @@ def cmd_mosaic(args):
     print(f"{src.name}: {cols} x {rows} cells, {len(tiles)} tiles at {args.tile}px "
           f"-> {out_path} ({image.width}x{image.height})")
     search_name = "k-d tree" if search == "tree" else "brute force"
-    print(f"matching ({how}): search by {search_name} {(t1 - t0) * 1000:.0f} ms, "
-          f"repeat rule {(t2 - t1) * 1000:.0f} ms"
+    print(f"matching ({how}): search by {search_name} + repeat rule {(t2 - t0) * 1000:.0f} ms"
           + (f", {fallbacks} cells had to repeat" if fallbacks else ""))
     print(f"different tiles used: {len(used)} of {len(tiles)}")
     print("most used: " + ", ".join(f"{tiles.names[i]} x{n}" for i, n in used.most_common(5)))
@@ -179,15 +169,73 @@ def parse_cell(text):
     return r, c
 
 
+def frames_zoom(args, picture, tiles):
+    pixels = np.asarray(picture)
+    h, w = pixels.shape[:2]
+    cell = cell_size_for(w, args.cols or 240)
+    colors = cell_averages(pixels, cell)
+    t0 = time.perf_counter()
+    choice, _, _ = choose_tiles(colors, tiles.colors, args.near)
+    t1 = time.perf_counter()
+    view = MosaicView(choice, tiles.images)
+    t2 = time.perf_counter()
+
+    # Dive targets: the eye and a yellow feather, found on the 60-across grid.
+    coarse = cell_size_for(w, 60)
+    picks = dict(pick_cells(cell_averages(pixels, coarse)))
+
+    def centre(rc):
+        x0, y0, x1, y1 = cell_box(h, w, coarse, *rc)
+        return (x0 + x1) / 2, (y0 + y1) / 2
+
+    def most_detailed_near(point):
+        """The cell within one step of `point` whose photo has the most detail,
+        so a dive doesn't end on a flat, near-black photo."""
+        c, r = int(point[0]), int(point[1])
+        near = [(rr, cc) for rr in range(max(0, r - 1), min(view.rows, r + 2))
+                for cc in range(max(0, c - 1), min(view.cols, c + 2))]
+        rr, cc = max(near, key=lambda rc: tiles.images[choice[rc]].std())
+        return cc + 0.5, rr + 0.5
+
+    targets = [("the eye", most_detailed_near(cell_point(centre(picks["the eye"]), h, w, cell))),
+               ("the yellow wing",
+                most_detailed_near(cell_point(centre(picks["a yellow feather"]), h, w, cell)))]
+    scene = ZoomScene(view, targets)
+    render_times = []
+
+    def timed_render(state):
+        t = time.perf_counter()
+        image = scene.render(state)
+        render_times.append(time.perf_counter() - t)
+        return image
+
+    t3 = time.perf_counter()
+    count = write_frames(scene.states(), timed_render, args.folder, args.max_frames)
+    total = time.perf_counter() - t3
+    fw, fh = view.full_size
+    rt = np.array(render_times) * 1000
+    print(f"scene 2 (zoom): {count} frames, {count / FPS:.1f} s at {FPS} fps, {W}x{H} -> {args.folder}")
+    print(f"  mosaic: {view.cols} x {view.rows} = {view.cols * view.rows:,} photos; at full size "
+          f"{fw:,} x {fh:,} px = {fw * fh / 1e9:.2f} gigapixels ({fw * fh * 3 / 1e9:.1f} GB as raw RGB), never built")
+    print(f"  matching {t1 - t0:.1f} s, tile copies {view.sizes} px built in {t2 - t1:.1f} s")
+    print(f"  one frame: render median {np.median(rt):.0f} ms, slowest {rt.max():.0f} ms; "
+          f"with PNG saving {total / count * 1000:.0f} ms per frame on average")
+    for label, (x, y) in targets:
+        print(f"  dive into {label}: cell {int(y)},{int(x)}")
+    return 0
+
+
 def cmd_frames(args):
-    tiles = load_tiles(args.tiles, size=160)
+    tiles = load_tiles(args.tiles, size=args.photo_size)
     if len(tiles) == 0:
         print(f"no pictures found in {args.tiles}", file=sys.stderr)
         return 1
     with Image.open(args.picture) as im:
         picture = im.convert("RGB")
+    if args.scene == "zoom":
+        return frames_zoom(args, picture, tiles)
     pixels = np.asarray(picture)
-    cell = cell_size_for(pixels.shape[1], args.cols)
+    cell = cell_size_for(pixels.shape[1], args.cols or 60)
     colors = cell_averages(pixels, cell)
     if args.cells:
         rows, cols = colors.shape[:2]
@@ -257,6 +305,13 @@ def cmd_check(args):
     frames = [scene.render(states[j]) for j in (0, len(states) // 2, -1)]
     ok = ok and len(states) > 100 and all(f.size == (W, H) for f in frames)
 
+    # The viewport: draw a whole view and a close-up of the same made-up tiles.
+    view = MosaicView(rng.integers(0, 200, (30, 40)), fake.images.repeat(4, 1).repeat(4, 2))
+    wide, wide_info = view.render(20, 15, view.fit_zoom(W, H), W, H)
+    close, close_info = view.render(20.5, 15.5, 500, W, H)
+    ok = ok and wide.size == close.size == (W, H)
+    ok = ok and wide_info["tiles"] == 1200 and close_info["tiles"] <= 16
+
     print(f"Tessera {__version__} check: {'ok' if ok else 'FAILED'} "
           f"({cols}x{rows} cells, {len(tiles)} tiles, mosaic in memory, no window)")
     return 0 if ok else 1
@@ -319,7 +374,11 @@ def main(argv=None):
     f.add_argument("folder", help="folder for frame_00000.png ... (old frame_*.png are removed)")
     f.add_argument("--picture", default="pictures/macaw.jpg", help="default pictures/macaw.jpg")
     f.add_argument("--tiles", default="photos", help="tile folder (default photos)")
-    f.add_argument("--cols", type=int, default=60, help="cells across (default 60)")
+    f.add_argument("--scene", choices=["search", "zoom"], default="search",
+                   help="search: how the k-d tree finds a tile; zoom: fly into the big mosaic")
+    f.add_argument("--cols", type=int, help="cells across (default 60 for search, 240 for zoom)")
+    f.add_argument("--photo-size", type=int, default=160,
+                   help="size the photos are loaded at (default 160, their full size)")
     f.add_argument("--near", type=int, default=32, help="closest tiles kept per cell (default 32)")
     f.add_argument("--cells", type=parse_cell, nargs="+", metavar="ROW,COL",
                    help="cells to follow (default: a red, a yellow, background leaves, the eye)")
