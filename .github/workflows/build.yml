@@ -1,0 +1,76 @@
+name: Build and release
+
+# On every push to main, on a clean Windows machine: run the tests and check
+# from source, build the Windows zip, prove the unzipped copy works on its own
+# (no Python), then publish the zip as a GitHub release anyone can download.
+#
+# Copyright (c) 2026 Tiny Moosh Games Inc. All rights reserved.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write  # create the release and attach the zip
+
+concurrency:
+  group: build-and-release
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Test, build and release (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install Pillow and NumPy
+        run: python -m pip install -r requirements.txt
+
+      - name: Run the tests
+        run: python -m unittest discover tests
+
+      - name: Run check from source
+        run: python -m tessera check
+
+      - name: Install PyInstaller
+        run: python -m pip install -r requirements-build.txt
+
+      - name: Build the Windows zip
+        shell: pwsh
+        run: ./tools/build_windows.ps1
+
+      - name: Unzip into an empty folder and run the packaged Tessera.exe
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./tools/verify_package.ps1 -Zip build/Tessera-windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tessera-windows
+          path: build/Tessera-windows.zip
+          if-no-files-found: error
+
+      - name: Publish the release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-${GITHUB_RUN_NUMBER}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --target "$GITHUB_SHA" \
+              --title "Tessera build ${GITHUB_RUN_NUMBER}" \
+              --notes "Windows 10 or 11, 64-bit. Download Tessera-windows.zip, unzip it and double-click Tessera.exe in the Tessera folder to open the viewer on the sample macaw. No Python needed. The sample macaw and photos are AI-generated pictures. Built and tested automatically from commit ${GITHUB_SHA}. (c) 2026 Tiny Moosh Games Inc. All rights reserved." \
+              --latest
+          fi
+          gh release upload "$tag" build/Tessera-windows.zip --clobber

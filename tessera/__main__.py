@@ -1,8 +1,10 @@
 """Command line: python -m tessera <command>."""
 
 import argparse
+import os
 import sys
 import time
+import traceback
 from collections import Counter
 from pathlib import Path
 
@@ -221,6 +223,33 @@ def frames_build(args, picture, tiles):
     return 0
 
 
+def app_dir():
+    """Where the app's files live: next to Tessera.exe when packaged, else the
+    project folder. The sample picture and photos are found from here."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+SAMPLE_PICTURE = str(app_dir() / "pictures" / "macaw.jpg")
+SAMPLE_TILES = str(app_dir() / "photos")
+
+
+def hide_own_console():
+    """When Tessera.exe was double-clicked, Windows made a console just for it;
+    close that once the window is up. A console shared with a terminal stays."""
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return False
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    attached = (ctypes.c_uint * 4)()
+    if kernel32.GetConsoleProcessList(attached, 4) != 1:
+        return False
+    kernel32.FreeConsole()
+    sys.stdout = sys.stderr = open(os.devnull, "w")
+    return True
+
+
 def cmd_view(args):
     tiles = load_tiles(args.tiles, size=args.photo_size)
     if len(tiles) == 0:
@@ -229,11 +258,31 @@ def cmd_view(args):
     with Image.open(args.picture) as im:
         picture = im.convert("RGB")
     width, height = (int(v) for v in args.size.lower().split("x"))
+    print(f"Tessera {__version__}  {COPYRIGHT}")
     print("matching and building tile copies...")
     view, colors, _, t_match, t_copies = build_big_view(picture, tiles, args.cols, args.near)
+    controller = ViewerController(view, tiles, colors, width, height)
     print(f"ready in {t_match + t_copies:.1f} s: scroll to zoom, drag to pan, click a photo, "
           f"double-click or 0 for the whole picture")
-    run_window(ViewerController(view, tiles, colors, width, height))
+    if os.environ.get("TESSERA_HEADLESS"):
+        # Everything up to the window: draw the first frame, and make sure
+        # tkinter and its Tk library are there. No window is opened.
+        import tkinter
+        image, info = controller.render(time.monotonic() + 1)
+        tk_dir = os.environ.get("TK_LIBRARY")
+        tk_ok = tk_dir is None or Path(tk_dir, "tk.tcl").is_file()
+        print(f"viewer ready (headless, no window): first frame {image.size[0]}x{image.size[1]}, "
+              f"{info['tiles']:,} tiles; tkinter {tkinter.TkVersion}, Tk library "
+              f"{'found' if tk_ok else 'MISSING'}")
+        return 0 if tk_ok else 1
+    hidden = hide_own_console()
+    try:
+        run_window(controller)
+    except Exception:
+        if not hidden:
+            raise
+        Path("tessera-error.txt").write_text(traceback.format_exc())
+        return 1
     return 0
 
 
@@ -392,8 +441,19 @@ def cmd_check(args):
     sharp_img, sharp_info = ctl.render(3.0)           # still, with a card: sharp
     ok = ok and quick_info["quick"] and not sharp_info["quick"] and sharp_img.size == (640, 400)
 
+    # The sample picture and photos that ship with the app.
+    sample = "missing"
+    if Path(SAMPLE_PICTURE).is_file() and Path(SAMPLE_TILES).is_dir():
+        with Image.open(SAMPLE_PICTURE) as im:
+            sample_size = im.size
+        sample_tiles = load_tiles(SAMPLE_TILES, size=8)
+        sample = f"{Path(SAMPLE_PICTURE).name} {sample_size[0]}x{sample_size[1]} + {len(sample_tiles)} photos"
+        ok = ok and len(sample_tiles) > 0
+    else:
+        ok = False
+
     print(f"Tessera {__version__} check: {'ok' if ok else 'FAILED'} "
-          f"({cols}x{rows} cells, {len(tiles)} tiles, mosaic in memory, no window)")
+          f"({cols}x{rows} cells, {len(tiles)} tiles, mosaic in memory, no window; sample: {sample})")
     return 0 if ok else 1
 
 
@@ -452,8 +512,8 @@ def main(argv=None):
 
     f = sub.add_parser("frames", help="draw the video scenes to numbered PNG files (no window)")
     f.add_argument("folder", help="folder for frame_00000.png ... (old frame_*.png are removed)")
-    f.add_argument("--picture", default="pictures/macaw.jpg", help="default pictures/macaw.jpg")
-    f.add_argument("--tiles", default="photos", help="tile folder (default photos)")
+    f.add_argument("--picture", default=SAMPLE_PICTURE, help="default: the sample macaw")
+    f.add_argument("--tiles", default=SAMPLE_TILES, help="tile folder (default: the 800 sample photos)")
     f.add_argument("--scene", choices=["search", "zoom", "viewer", "build"], default="search",
                    help="search: how the k-d tree finds a tile; zoom: fly into the big mosaic; "
                         "viewer: the viewer driven by a scripted mouse; build: photos fly from "
@@ -469,8 +529,8 @@ def main(argv=None):
     f.set_defaults(func=cmd_frames)
 
     v = sub.add_parser("view", help="open the zoomable viewer window")
-    v.add_argument("--picture", default="pictures/macaw.jpg", help="default pictures/macaw.jpg")
-    v.add_argument("--tiles", default="photos", help="tile folder (default photos)")
+    v.add_argument("--picture", default=SAMPLE_PICTURE, help="default: the sample macaw")
+    v.add_argument("--tiles", default=SAMPLE_TILES, help="tile folder (default: the 800 sample photos)")
     v.add_argument("--cols", type=int, default=240, help="cells across (default 240)")
     v.add_argument("--near", type=int, default=32, help="closest tiles kept per cell (default 32)")
     v.add_argument("--photo-size", type=int, default=160, help="photo size to load (default 160)")
@@ -480,6 +540,14 @@ def main(argv=None):
     c = sub.add_parser("check", help="start up and exit without opening a window")
     c.set_defaults(func=cmd_check)
 
+    if argv is None:
+        argv = sys.argv[1:]
+    if not argv:                     # no arguments (e.g. a double-click): the viewer
+        argv = ["view"]
+    if hasattr(sys.stdout, "reconfigure"):
+        # Piped or redirected output (CI logs, files) is written as UTF-8.
+        piped = not sys.stdout.isatty()
+        sys.stdout.reconfigure(errors="replace", **({"encoding": "utf-8"} if piped else {}))
     args = parser.parse_args(argv)
     return args.func(args)
 

@@ -1,3 +1,6 @@
 out/
 __pycache__/
 *.pyc
+.venv/
+build/
+tessera-error.txt
