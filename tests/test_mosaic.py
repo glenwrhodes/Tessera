@@ -67,6 +67,17 @@ class NearestAndSpreadTests(unittest.TestCase):
         self.assertEqual(fallbacks, 3)
         self.assertTrue(np.all(choice == 0))
 
+    def test_slack_breaks_the_spread_but_never_touches(self):
+        cand = np.tile(np.arange(7), (1, 6, 1))                   # every cell: 0, 1, 2, ...
+        dists = np.tile([0.0, 1, 50, 51, 52, 53, 54], (1, 6, 1))  # tiles 2+ are much worse
+        strict, _ = pick_spread(cand, 3)
+        np.testing.assert_array_equal(strict, [[0, 1, 2, 3, 0, 1]])   # 0 is 4 cells back
+        loose, _ = pick_spread(cand, 3, dists, slack=10)
+        np.testing.assert_array_equal(loose, [[0, 1, 0, 1, 0, 1]])
+        self.assertEqual(near_repeats(loose, 1), 0)
+        wide, _ = pick_spread(cand, 3, dists, slack=100)          # never worth breaking
+        np.testing.assert_array_equal(wide, strict)
+
     def test_near_repeats_counts_both_cells_of_a_pair(self):
         choice = np.arange(16).reshape(4, 4)
         self.assertEqual(near_repeats(choice, 3), 0)

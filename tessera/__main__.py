@@ -14,6 +14,7 @@ from .grid import cell_averages, cell_size_for, paint_cells
 from .frames import FPS, H, W, SearchScene, cell_label, pick_cells, write_frames
 from .kdtree import KDTree
 from .layout import side_by_side
+from .look import style_tiles
 from .race import race
 from .mosaic import (assemble, color_error, k_nearest_brute, match_brute,
                      near_repeats, pick_spread)
@@ -117,16 +118,19 @@ def cmd_mosaic(args):
     k = 1 if args.spread == 0 else args.near
     t0 = time.perf_counter()
     if search == "tree":
-        candidates, _ = KDTree(tiles.colors).query(colors, k)
+        candidates, dists = KDTree(tiles.colors).query(colors, k)
     else:
-        candidates, _ = k_nearest_brute(colors, tiles.colors, k)
+        candidates, dists = k_nearest_brute(colors, tiles.colors, k)
     t1 = time.perf_counter()
-    choice, fallbacks = pick_spread(candidates, args.spread)
+    slack = None if args.slack < 0 else args.slack
+    choice, fallbacks = pick_spread(candidates, args.spread, dists, slack)
     t2 = time.perf_counter()
     how = ("closest only" if args.spread == 0
-           else f"closest {args.near}, no repeat within {args.spread} cells")
+           else f"closest {args.near}, no repeat within {args.spread} cells"
+           + ("" if slack is None else f" unless {slack:g} worse, never touching"))
 
-    image = Image.fromarray(assemble(tiles.images, choice))
+    faces = tiles.images if args.plain else style_tiles(tiles.images)
+    image = Image.fromarray(assemble(faces, choice))
     out_path = Path(args.out) if args.out else Path("out") / f"{src.stem}_mosaic.png"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     image.save(out_path)
@@ -287,6 +291,10 @@ def main(argv=None):
                    help="how many of the closest tiles each cell may choose from (default 32)")
     m.add_argument("--spread", type=int, default=3,
                    help="no photo repeats within this many cells; 0 = closest tile only (default 3)")
+    m.add_argument("--slack", type=float, default=10,
+                   help="a cell may break the spread rule when the best allowed tile is this "
+                        "much worse in colour (RGB distance); -1 = never (default 10)")
+    m.add_argument("--plain", action="store_true", help="no grout or bevel, just the photos")
     m.add_argument("--compare", action="store_true",
                    help="also write <out>_compare.png (closest-only vs this) and print the colour cost")
     m.add_argument("--search", choices=["auto", "brute", "tree"], default="auto",

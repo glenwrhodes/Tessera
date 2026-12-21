@@ -57,10 +57,16 @@ def k_nearest_brute(cell_colors, tile_colors, k, chunk=2048):
     return idx.reshape(*lead, k), dist.reshape(*lead, k)
 
 
-def pick_spread(candidates, radius):
+def pick_spread(candidates, radius, dists=None, slack=None):
     """Choose one tile per cell from its candidate list (closest first), never
     reusing a tile already placed within `radius` cells (in any direction,
     diagonals included). Cells are filled row by row.
+
+    With dists and slack: a cell may break that rule when the best tile it
+    allows is more than `slack` further away in colour than the best tile
+    that merely isn't touching a copy of itself; it then takes the latter.
+    A tile is never placed right next to itself (diagonals included) unless
+    every candidate is blocked.
 
     If every candidate is blocked the closest one is used anyway; the number
     of such cells is returned. With more than 2*radius*(radius+1) candidates
@@ -68,22 +74,32 @@ def pick_spread(candidates, radius):
     radius are already filled.
 
     candidates: rows x cols x k tile indices.  radius 0 = always the closest.
+    dists:      rows x cols x k colour distances, same order (needed for slack).
     Returns (choice rows x cols, fallback count).
     """
     rows, cols, _ = candidates.shape
     choice = np.full((rows, cols), -1, np.intp)
     fallbacks = 0
+    use_slack = slack is not None and dists is not None and radius > 1
+
+    def first_free(cand, blocked):
+        return next((j for j, t in enumerate(cand) if t not in blocked), None)
+
     for r in range(rows):
-        r0 = max(0, r - radius)
         for c in range(cols):
-            blocked = set(choice[r0:r + 1, max(0, c - radius):c + radius + 1].ravel().tolist())
-            for t in candidates[r, c].tolist():
-                if t not in blocked:
-                    choice[r, c] = t
-                    break
-            else:
-                choice[r, c] = candidates[r, c, 0]
+            cand = candidates[r, c].tolist()
+            far = set(choice[max(0, r - radius):r + 1, max(0, c - radius):c + radius + 1].ravel().tolist())
+            pick = first_free(cand, far)
+            if use_slack:
+                near = set(choice[max(0, r - 1):r + 1, max(0, c - 1):c + 2].ravel().tolist())
+                ok = first_free(cand, near)
+                if ok is not None and (pick is None or dists[r, c, pick] - dists[r, c, ok] > slack):
+                    pick = ok
+            if pick is None:
+                choice[r, c] = cand[0]
                 fallbacks += 1
+            else:
+                choice[r, c] = cand[pick]
     return choice, fallbacks
 
 
