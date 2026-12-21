@@ -11,7 +11,9 @@ from PIL import Image
 
 from . import COPYRIGHT, __version__
 from .grid import cell_averages, cell_size_for, paint_cells
-from .mosaic import assemble, match_brute
+from .layout import side_by_side
+from .mosaic import (assemble, color_error, k_nearest_brute, match_brute,
+                     near_repeats, pick_spread)
 from .tiles import (FAMILY_ORDER, color_order, contact_sheet, family_counts,
                     load_tiles, tileset_from_images)
 
@@ -67,8 +69,15 @@ def cmd_mosaic(args):
     cell = cell_size_for(pixels.shape[1], args.cols)
     colors = cell_averages(pixels, cell)
 
+    rows, cols = colors.shape[:2]
     t0 = time.perf_counter()
-    choice = match_brute(colors, tiles.colors)
+    if args.spread == 0:
+        choice, fallbacks = match_brute(colors, tiles.colors), 0
+        how = "closest only"
+    else:
+        candidates, _ = k_nearest_brute(colors, tiles.colors, args.near)
+        choice, fallbacks = pick_spread(candidates, args.spread)
+        how = f"closest {args.near}, no repeat within {args.spread} cells"
     match_ms = (time.perf_counter() - t0) * 1000
 
     image = Image.fromarray(assemble(tiles.images, choice))
@@ -76,14 +85,37 @@ def cmd_mosaic(args):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     image.save(out_path)
 
-    rows, cols = choice.shape
     used = Counter(choice.ravel().tolist())
     print(f"{src.name}: {cols} x {rows} cells, {len(tiles)} tiles at {args.tile}px "
           f"-> {out_path} ({image.width}x{image.height})")
-    print(f"matching (brute force, {rows * cols} cells x {len(tiles)} tiles): "
-          f"{match_ms:.1f} ms")
+    print(f"matching (brute force, {how}): {match_ms:.1f} ms"
+          + (f", {fallbacks} cells had to repeat" if fallbacks else ""))
     print(f"different tiles used: {len(used)} of {len(tiles)}")
     print("most used: " + ", ".join(f"{tiles.names[i]} x{n}" for i, n in used.most_common(5)))
+
+    if args.compare:
+        plain = match_brute(colors, tiles.colors)
+        print(f"\n{'':24}{'closest only':>14}{'with rule':>12}")
+        rows_out = [("different tiles used", lambda ch: len(set(ch.ravel().tolist())))]
+        rows_out.append(("most uses of one tile", lambda ch: max(Counter(ch.ravel().tolist()).values())))
+        rows_out.append(("cells touching a twin", lambda ch: near_repeats(ch, 1)))
+        r = max(args.spread, 1)
+        rows_out.append((f"twin within {r} cells", lambda ch: near_repeats(ch, r)))
+        for label, fn in rows_out:
+            print(f"{label:24}{fn(plain):>14}{fn(choice):>12}")
+        e0, e1 = (color_error(colors, tiles.colors, ch) for ch in (plain, choice))
+        for label, fn in [("colour error mean", np.mean), ("colour error median", np.median),
+                          ("colour error 90th pct", lambda e: np.percentile(e, 90)),
+                          ("colour error worst", np.max)]:
+            print(f"{label:24}{fn(e0):>14.1f}{fn(e1):>12.1f}")
+        changed = choice != plain
+        print(f"cells that changed tile: {changed.sum()} of {choice.size}; "
+              f"their error went {e0[changed].mean():.1f} -> {e1[changed].mean():.1f}")
+        cmp_path = out_path.with_name(out_path.stem + "_compare.png")
+        side_by_side([Image.fromarray(assemble(tiles.images, plain)), image],
+                     ["Before: closest tile only",
+                      f"After: {how}"]).save(cmp_path)
+        print(f"before/after -> {cmp_path}")
     return 0
 
 
@@ -110,6 +142,12 @@ def cmd_check(args):
     mosaic = assemble(tiles.images, choice)
     ok = ok and mosaic.shape == (6 * 16, 12 * 16, 3)
     ok = ok and tiles.names[choice[0, 0]] == "red" and tiles.names[choice[0, -1]] == "blue"
+
+    # The repeat rule on a flat grey picture: 13 choices, radius 2 -> no twins.
+    greys = np.repeat(np.arange(0, 260, 10, dtype=float)[:, None], 3, axis=1)
+    candidates, _ = k_nearest_brute(np.full((8, 8, 3), 128.0), greys, 13)
+    spread, fallbacks = pick_spread(candidates, 2)
+    ok = ok and fallbacks == 0 and near_repeats(spread, 2) == 0
 
     print(f"Tessera {__version__} check: {'ok' if ok else 'FAILED'} "
           f"({cols}x{rows} cells, {len(tiles)} tiles, mosaic in memory, no window)")
@@ -141,6 +179,12 @@ def main(argv=None):
     m.add_argument("tiles", help="folder of tile pictures")
     m.add_argument("--cols", type=int, default=60, help="cells across (default 60)")
     m.add_argument("--tile", type=int, default=32, help="tile size in px (default 32)")
+    m.add_argument("--near", type=int, default=32,
+                   help="how many of the closest tiles each cell may choose from (default 32)")
+    m.add_argument("--spread", type=int, default=3,
+                   help="no photo repeats within this many cells; 0 = closest tile only (default 3)")
+    m.add_argument("--compare", action="store_true",
+                   help="also write <out>_compare.png (closest-only vs this) and print the colour cost")
     m.add_argument("--out", help="output PNG (default out/<name>_mosaic.png)")
     m.set_defaults(func=cmd_mosaic)
 
