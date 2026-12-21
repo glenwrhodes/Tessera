@@ -11,8 +11,29 @@ distances by lower tile index.
 """
 
 import heapq
+from dataclasses import dataclass
 
 import numpy as np
+
+
+@dataclass
+class SearchTrace:
+    """Every stage of query() for one cell, for drawing it."""
+    cell: np.ndarray        # the colour searched for
+    k: int
+    path: list              # root down to the smallest node holding >= k points
+    seed: int               # the node the starting radius comes from
+    radius: float           # distance to the k-th closest point in the seed
+    levels: list            # per tree level: [(node, inside_radius), ...]
+    leaves: list            # leaves that survived, in visiting order
+    ids: np.ndarray         # the k closest, closest first (same as query())
+    dists: np.ndarray
+    seed_measured: int      # distances measured to set the radius
+    leaf_measured: int      # distances measured in the surviving leaves
+
+    @property
+    def measured(self):
+        return self.seed_measured + self.leaf_measured
 
 
 def smallest_k(d2, ids, k):
@@ -175,6 +196,45 @@ class KDTree:
         rows_d2[cq, slot], rows_id[cq, slot] = cd, cp
         ids, best = smallest_k(rows_d2, rows_id, k)
         return ids, np.sqrt(best)
+
+    def trace(self, cell, k):
+        """Run query()'s three stages for one cell and record each of them."""
+        q = np.asarray(cell, np.float64).reshape(-1)
+        k = max(1, min(k, len(self)))
+        size = self.end - self.start
+
+        path = [0]                                    # stage 1: walk down
+        while self.left[path[-1]] >= 0:
+            node = path[-1]
+            child = self.left[node] if q[self.dim[node]] < self.split[node] else self.right[node]
+            if size[child] < k:
+                break
+            path.append(int(child))
+        seed = path[-1]
+        for _ in range(self.seed_up):
+            seed = int(self.parent[seed])
+        s, e = self.start[seed], self.end[seed]
+        seed_d2 = ((q - self.sorted_points[s:e]) ** 2).sum(axis=1)
+        radius2 = np.partition(seed_d2, k - 1)[k - 1]
+
+        levels, leaves, frontier = [], [], [0]        # stage 2: rule out boxes
+        while frontier:
+            level, below = [], []
+            for node in frontier:
+                inside = self._box_d2(node, q) <= radius2
+                level.append((node, bool(inside)))
+                if inside and self.left[node] < 0:
+                    leaves.append(node)
+                elif inside:
+                    below += [int(self.left[node]), int(self.right[node])]
+            levels.append(level)
+            frontier = below
+
+        slots = np.concatenate([np.arange(self.start[n], self.end[n]) for n in leaves])
+        d2 = ((q - self.sorted_points[slots]) ** 2).sum(axis=1)   # stage 3: measure
+        ids, best = smallest_k(d2[None, :], self.order[slots][None, :], k)
+        return SearchTrace(q, k, path, seed, float(np.sqrt(radius2)), levels, leaves,
+                           ids[0], np.sqrt(best[0]), int(e - s), int(len(slots)))
 
     def query_simple(self, cells, k):
         """Search one cell at a time (the textbook way). Same results as query()."""

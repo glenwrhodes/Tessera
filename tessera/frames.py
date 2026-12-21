@@ -1,0 +1,485 @@
+"""Frame mode: scenes drawn straight to numbered PNG files. Nothing is shown
+on screen and nothing is captured from it.
+
+Scene 1 ("search") follows one cell at a time through the k-d tree search:
+the photos are dots at their colour, the tree's boxes are drawn over them,
+and the stages of KDTree.query() play out step by step (via KDTree.trace).
+"""
+
+import shutil
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from . import COPYRIGHT
+from .grid import cell_box
+from .kdtree import KDTree
+from .tiles import color_family
+
+W, H, FPS = 1600, 900, 30
+BG = (18, 18, 22)
+TEXT = (236, 236, 236)
+MUTED = (150, 150, 162)
+NOTE = (205, 205, 215)
+FAINT = (78, 78, 90)
+WHITE = (255, 255, 255)
+SEED = (80, 200, 255)
+KEEP = (90, 225, 120)
+OUT = (58, 58, 64)
+HIDDEN = (80, 110, 230)
+WIN = (255, 210, 60)
+
+PLOT_X, PLOT_Y, PLOT = 850, 100, 700      # the colour plot (a square)
+PIC_X, PIC_Y, PIC_W = 30, 88, 700         # the picture
+CHANNELS = ("red", "green", "blue")
+
+_fonts = {}
+
+
+def font(size):
+    if size not in _fonts:
+        _fonts[size] = ImageFont.load_default(size=size)
+    return _fonts[size]
+
+
+def wrap(draw, text, fnt, width):
+    """Split text into lines that fit `width` pixels."""
+    lines, line = [], ""
+    for word in text.split():
+        trial = f"{line} {word}".strip()
+        if draw.textlength(trial, font=fnt) <= width or not line:
+            line = trial
+        else:
+            lines.append(line)
+            line = word
+    return lines + ([line] if line else [])
+
+
+def seconds(s):
+    return max(1, round(s * FPS))
+
+
+def ordinal(n):
+    if 10 <= n % 100 <= 20:
+        return f"{n}th"
+    return f"{n}{ {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th') }"
+
+
+def ease(t):
+    return t * t * (3 - 2 * t)
+
+
+def pick_cells(cell_colors):
+    """Four cells worth watching: a red, a yellow, a dark green and an 'eye'
+    (the dark cell whose neighbours are brightest). Returns [(label, (r, c))]."""
+    def nearest(target):
+        d = ((cell_colors - np.array(target, float)) ** 2).sum(axis=-1)
+        return tuple(int(v) for v in np.unravel_index(d.argmin(), d.shape))
+    lum = cell_colors @ np.array([0.299, 0.587, 0.114])
+    pad = np.pad(lum, 1, mode="edge")
+    h, w = lum.shape
+    around = sum(pad[1 + dr:h + 1 + dr, 1 + dc:w + 1 + dc]
+                 for dr in (-1, 0, 1) for dc in (-1, 0, 1) if (dr, dc) != (0, 0)) / 8
+    eye = tuple(int(v) for v in np.unravel_index((around - lum).argmax(), lum.shape))
+    return [("a red feather", nearest((205, 30, 30))), ("a yellow feather", nearest((235, 190, 20))),
+            ("background leaves", nearest((45, 70, 40))), ("the eye", eye)]
+
+
+class SearchScene:
+    """Scene 1: how the k-d tree finds a tile for a cell.
+
+    picture:     the PIL picture the mosaic is made from
+    cell_colors: rows x cols x 3 average colours of its grid
+    cell:        grid cell size in picture pixels
+    tiles:       TileSet (thumbnails at any size)
+    cells:       [(label, (row, col)), ...] to search for, in order
+    """
+
+    def __init__(self, picture, cell_colors, cell, tiles, cells, k=32, axes=(0, 1)):
+        self.picture = picture.convert("RGB")
+        self.cell_colors = cell_colors
+        self.cell = cell
+        self.tiles = tiles
+        self.cells = cells
+        self.tree = KDTree(tiles.colors)
+        self.k = min(k, len(tiles))
+        self.ax, self.ay = axes
+        self.hidden = ({0, 1, 2} - set(axes)).pop()
+
+        scale = PIC_W / self.picture.width
+        self.pic_scale = scale
+        self.pic_small = self.picture.resize((PIC_W, round(self.picture.height * scale)),
+                                             Image.Resampling.LANCZOS)
+        t = self.tree
+        sp = t.sorted_points
+        self.dot_x = PLOT_X + sp[:, self.ax] / 255 * PLOT
+        self.dot_y = PLOT_Y + PLOT - sp[:, self.ay] / 255 * PLOT
+        self.dot_rgb = [tuple(int(round(v)) for v in c) for c in sp]
+        self.pos_of = np.empty(len(t), np.intp)          # tile id -> position in tree order
+        self.pos_of[t.order] = np.arange(len(t))
+        self.depth = np.zeros(t.node_count, np.intp)
+        for node in range(t.node_count):
+            if t.left[node] >= 0:
+                self.depth[t.left[node]] = self.depth[t.right[node]] = self.depth[node] + 1
+        self.leaves = [int(n) for n in np.flatnonzero(t.left < 0)]
+        self._thumbs = {}
+
+    # ---------------------------------------------------------------- helpers
+    def px(self, v):
+        return PLOT_X + v / 255 * PLOT
+
+    def py(self, v):
+        return PLOT_Y + PLOT - v / 255 * PLOT
+
+    def node_rect(self, node):
+        lo, hi = self.tree.lo[node], self.tree.hi[node]
+        return [self.px(lo[self.ax]), self.py(hi[self.ay]), self.px(hi[self.ax]), self.py(lo[self.ay])]
+
+    def node_range(self, node):
+        return slice(int(self.tree.start[node]), int(self.tree.end[node]))
+
+    def box_d2_shown(self, node, q):
+        """Box distance using only the two channels on screen."""
+        axes = [self.ax, self.ay]
+        lo, hi = self.tree.lo[node][axes], self.tree.hi[node][axes]
+        gap = np.maximum(lo - q[axes], 0) + np.maximum(q[axes] - hi, 0)
+        return float((gap ** 2).sum())
+
+    def thumb(self, tile_id, size):
+        key = (tile_id, size)
+        if key not in self._thumbs:
+            im = Image.fromarray(self.tiles.images[tile_id])
+            self._thumbs[key] = im.resize((size, size), Image.Resampling.LANCZOS)
+        return self._thumbs[key]
+
+    def blank(self):
+        n = len(self.tree)
+        return dict(caption="", subtitle="", cell=None, dots=1.0, faint=list(self.leaves),
+                    styles={}, dim=np.zeros(n), measured=np.zeros(n, bool), rings=[],
+                    winner=None, radius=None, checks=(0, 0), ruled_out=None, top=[])
+
+    # ---------------------------------------------------------------- timeline
+    def states(self):
+        yield from self.intro()
+        for i, (label, rc) in enumerate(self.cells):
+            yield from self.search(i, label, rc)
+
+    def intro(self):
+        n = len(self.tree)
+        s = dict(self.blank(), faint=[], subtitle=f"{n} photos",
+                 caption=f"Each of the {n} photos is a dot at its average colour.")
+        for f in range(seconds(2.0)):
+            yield dict(s, dots=min(1.0, f / seconds(0.7)))
+        s["caption"] = ("The k-d tree cuts them in half again and again, each time across "
+                        "red, green or blue, whichever is most spread out.")
+        for depth in range(int(self.depth.max()) + 1):
+            nodes = np.flatnonzero(self.depth == depth)
+            styles = {int(nd): (WHITE, 2) for nd in nodes}
+            for _ in range(seconds(0.45)):
+                yield dict(s, styles=styles)
+        s["caption"] = (f"That leaves {len(self.leaves)} small boxes of at most "
+                        f"{self.tree.leaf_size} photos. Each box knows its own edges.")
+        for _ in range(seconds(1.8)):
+            yield dict(s, faint=list(self.leaves))
+
+    def search(self, i, label, rc):
+        # The first cell plays at teaching pace; later ones faster, since the
+        # steps are familiar by then.
+        pace = 1.0 if i == 0 else 0.6
+
+        def seconds(s):
+            return max(1, round(s * pace * FPS))
+
+        t, k = self.tree, self.k
+        color = self.cell_colors[rc]
+        tr = t.trace(color, k)
+        rgb = tuple(int(round(v)) for v in color)
+        s = dict(self.blank(), cell=(rc, rgb),
+                 subtitle=f"Cell {i + 1} of {len(self.cells)}: {label}")
+
+        s["caption"] = (f"This cell is {label}, colour {rgb}. Which of the {len(t)} photos "
+                        f"is closest in colour? (We keep the {k} closest for the repeat rule.)")
+        for _ in range(seconds(2.2)):
+            yield s
+
+        # Stage 1: walk down, then step back up to the seed box.
+        s["caption"] = (f"Walk down the tree: at each cut, go to the side this colour is on, "
+                        f"while the box still holds at least {k} photos.")
+        for j, node in enumerate(tr.path):
+            styles = {nd: (WHITE, 1) for nd in tr.path[:j]}
+            styles[node] = (WHITE, 3)
+            for _ in range(seconds(0.5)):
+                yield dict(s, styles=styles)
+        seed = slice(int(t.start[tr.seed]), int(t.end[tr.seed]))
+        n_seed = seed.stop - seed.start
+        s["styles"] = {tr.seed: (SEED, 3)}
+        s["caption"] = (f"Step back up one level, to a box of {n_seed} photos, and measure "
+                        f"the colour distance to every one of them.")
+        for _ in range(seconds(0.8)):
+            yield s
+        frames = seconds(1.2)
+        for f in range(frames + 1):
+            m = round(n_seed * f / frames)
+            measured = s["measured"].copy()
+            measured[seed.start:seed.start + m] = True
+            yield dict(s, measured=measured, checks=(m, 0))
+            if f == frames:
+                s["measured"], s["checks"] = measured, (m, 0)
+
+        # The circle.
+        r = tr.radius
+        s["caption"] = (f"The {ordinal(k)} closest of those is {r:.0f} away. So the {k} closest of "
+                        f"all {len(t)} must be within {r:.0f} of this colour: inside the circle.")
+        frames = seconds(1.2)
+        for f in range(frames + 1):
+            yield dict(s, radius=r * ease(f / frames))
+        s["radius"] = r
+        for _ in range(seconds(1.2)):
+            yield s
+
+        # Stage 2: rule out boxes, level by level.
+        ruled = {}                        # node -> outline colour, kept to the end
+        dim = s["dim"].copy()
+        for level_no, level in enumerate(tr.levels):
+            outs = [nd for nd, inside in level if not inside]
+            ins = [nd for nd, inside in level if inside]
+            hidden = [nd for nd in outs if self.box_d2_shown(nd, tr.cell) <= r * r]
+            gone = sum(t.end[nd] - t.start[nd] for nd in outs)
+            if outs:
+                cap = (f"Level {level_no}: {len(level)} box{'es' if len(level) > 1 else ''} checked. "
+                       f"{len(outs)} lie{'s' if len(outs) == 1 else ''} wholly outside the circle, "
+                       f"so {gone} photos are ruled out without being measured.")
+                if hidden:
+                    cap += f" Blue outline: near here, but too far in {CHANNELS[self.hidden]}."
+            else:
+                cap = (f"Level {level_no}: {len(level)} box{'es' if len(level) > 1 else ''} checked. "
+                       f"Every one reaches the circle, so look inside.")
+            s["caption"] = cap
+            look = {nd: (WHITE, 2) for nd in ins + outs}
+            for _ in range(seconds(0.35)):
+                yield dict(s, styles={**{nd: (c, 1) for nd, c in ruled.items()}, **look})
+            frames = seconds(0.55 if outs else 0.35)
+            start_dim = dim.copy()
+            for nd in outs:
+                ruled[nd] = HIDDEN if nd in hidden else OUT
+            for f in range(frames + 1):
+                a = ease(f / frames)
+                dim = start_dim.copy()
+                for nd in outs:
+                    rg = self.node_range(nd)
+                    dim[rg] = np.maximum(dim[rg], a)
+                styles = {nd: (c, 2 if c == HIDDEN else 1) for nd, c in ruled.items()}
+                styles.update({nd: (KEEP, 2) for nd in ins})
+                yield dict(s, dim=dim, styles=styles)
+            s["dim"] = dim
+            if outs:
+                for _ in range(seconds(0.9 + 0.5 * bool(hidden))):
+                    yield dict(s, styles=styles)
+        ruled_styles = {nd: (c, 2 if c == HIDDEN else 1) for nd, c in ruled.items()}
+
+        # Stage 3: measure the surviving leaves.
+        n_leaf = sum(t.end[nd] - t.start[nd] for nd in tr.leaves)
+        s["styles"] = {**ruled_styles, **{nd: (KEEP, 3) for nd in tr.leaves}}
+        s["caption"] = (f"Only {len(tr.leaves)} small boxes reach the circle. Their {n_leaf} "
+                        f"photos are the only ones left to measure.")
+        for _ in range(seconds(1.6)):
+            yield s
+        per_leaf = max(2, seconds(1.6) // len(tr.leaves))
+        checks = 0
+        for nd in tr.leaves:
+            measured = s["measured"].copy()
+            measured[self.node_range(nd)] = True
+            checks += int(t.end[nd] - t.start[nd])
+            s["measured"], s["checks"] = measured, (n_seed, checks)
+            s["styles"] = {**s["styles"], nd: (WHITE, 3)}
+            for _ in range(per_leaf):
+                yield s
+            s["styles"] = {**s["styles"], nd: (KEEP, 3)}
+
+        # The answer.
+        winner = int(tr.ids[0])
+        total = tr.measured
+        never = int((~s["measured"]).sum())
+        s.update(rings=[int(self.pos_of[i]) for i in tr.ids], winner=int(self.pos_of[winner]),
+                 top=[int(i) for i in tr.ids], ruled_out=never)
+        s["caption"] = (f"Closest: {self.tiles.names[winner]}, {tr.dists[0]:.0f} away. "
+                        f"{total} colour distances measured instead of {len(t)}; "
+                        f"{never} photos were never looked at.")
+        for _ in range(seconds(3.5)):
+            yield s
+
+    # ---------------------------------------------------------------- drawing
+    def render(self, s):
+        im = Image.new("RGB", (W, H), BG)
+        d = ImageDraw.Draw(im)
+        t = self.tree
+        n = len(t)
+
+        d.text((30, 16), "How the k-d tree finds a tile", font=font(34), fill=TEXT)
+        d.text((30, 58), s["subtitle"], font=font(20), fill=MUTED)
+
+        # Left: the picture with the cell marked.
+        im.paste(self.pic_small, (PIC_X, PIC_Y))
+        if s["cell"]:
+            (r, c), rgb = s["cell"]
+            x0, y0, x1, y1 = (v * self.pic_scale for v in cell_box(
+                self.picture.height, self.picture.width, self.cell, r, c))
+            d.rectangle([PIC_X + x0 - 4, PIC_Y + y0 - 4, PIC_X + x1 + 4, PIC_Y + y1 + 4],
+                        outline=(0, 0, 0), width=5)
+            d.rectangle([PIC_X + x0 - 3, PIC_Y + y0 - 3, PIC_X + x1 + 3, PIC_Y + y1 + 3],
+                        outline=WHITE, width=3)
+
+        # Left: cell colour -> closest photo, and the k closest.
+        sy = PIC_Y + self.pic_small.height + 14
+        if s["cell"]:
+            rgb = s["cell"][1]
+            d.text((30, sy), "this cell", font=font(18), fill=MUTED)
+            d.rectangle([30, sy + 24, 180, sy + 174], fill=rgb, outline=(110, 110, 120))
+            d.text((30, sy + 180), f"{rgb}", font=font(17), fill=MUTED)
+            d.line([194, sy + 99, 214, sy + 99], fill=MUTED, width=3)
+            d.polygon([(214, sy + 92), (224, sy + 99), (214, sy + 106)], fill=MUTED)
+            d.text((236, sy), "closest photo", font=font(18), fill=MUTED)
+            if s["top"]:
+                win = s["top"][0]
+                im.paste(self.thumb(win, 150), (236, sy + 24))
+                d.rectangle([235, sy + 23, 387, sy + 175], outline=WIN, width=2)
+                d.text((236, sy + 180), self.tiles.names[win], font=font(17), fill=MUTED)
+                d.text((410, sy), f"the {len(s['top'])} closest, for the repeat rule",
+                       font=font(16), fill=MUTED)
+                for j, tid in enumerate(s["top"][:32]):
+                    tx, ty = 410 + (j % 8) * 40, sy + 24 + (j // 8) * 40
+                    im.paste(self.thumb(tid, 38), (tx, ty))
+            else:
+                d.rectangle([236, sy + 24, 386, sy + 174], outline=(70, 70, 80), width=2)
+                d.text((296, sy + 76), "?", font=font(44), fill=(90, 90, 100))
+
+        # Left: the running count.
+        seed_checks, leaf_checks = s["checks"]
+        checks = seed_checks + leaf_checks
+        cy = 790
+        d.text((30, cy - 8), "colour distances measured", font=font(18), fill=MUTED)
+        d.text((30, cy + 14), f"{checks}", font=font(44), fill=TEXT)
+        d.text((30 + d.textlength(f"{checks}", font=font(44)) + 8, cy + 30), f"of {n}",
+               font=font(22), fill=MUTED)
+        ruled_out = s["ruled_out"]
+        if ruled_out is None:
+            ruled_out = int(((s["dim"] > 0.5) & ~s["measured"]).sum())
+        if ruled_out:
+            d.text((330, cy + 28), f"ruled out without measuring: {ruled_out}",
+                   font=font(20), fill=NOTE)
+        bar_y, bar_w = 866, 700
+        d.rectangle([30, bar_y, 30 + bar_w, bar_y + 10], fill=(40, 40, 46))
+        x = 30
+        for count, colour in ((seed_checks, SEED), (leaf_checks, KEEP)):
+            if count:
+                w = bar_w * count / n
+                d.rectangle([x, bar_y, x + w, bar_y + 10], fill=colour)
+                x += w
+        d.text((30, 882), f"Tessera  |  {COPYRIGHT}", font=font(13), fill=(100, 100, 110))
+
+        # Right: note about the flattened view.
+        note = (f"Flattened view: {CHANNELS[self.ax]} across, {CHANNELS[self.ay]} up. "
+                f"{CHANNELS[self.hidden].capitalize()} is hidden, so the circle is the shadow of a "
+                f"ball, and a box can touch it here yet be too far away in "
+                f"{CHANNELS[self.hidden]}. Those boxes are outlined in blue.")
+        for j, line in enumerate(wrap(d, note, font(17), PLOT)):
+            d.text((PLOT_X, 12 + j * 22), line, font=font(17), fill=NOTE)
+
+        # Right: the plot.
+        d.rectangle([PLOT_X - 1, PLOT_Y - 1, PLOT_X + PLOT + 1, PLOT_Y + PLOT + 1],
+                    fill=(26, 26, 31), outline=(60, 60, 70))
+        for v in (0, 128, 255):
+            d.text((self.px(v) - 8, PLOT_Y + PLOT + 6), str(v), font=font(14), fill=MUTED)
+            d.text((PLOT_X - 34, self.py(v) - 8), str(v), font=font(14), fill=MUTED)
+        d.text((PLOT_X + PLOT - 40, PLOT_Y + PLOT + 6), CHANNELS[self.ax], font=font(15), fill=TEXT)
+        d.text((PLOT_X - 46, PLOT_Y - 24), CHANNELS[self.ay], font=font(15), fill=TEXT)
+
+        if s["radius"] and s["cell"]:
+            layer = Image.new("RGBA", (PLOT, PLOT), (0, 0, 0, 0))
+            ld = ImageDraw.Draw(layer)
+            rgb = s["cell"][1]
+            cx, cy2 = rgb[self.ax] / 255 * PLOT, PLOT - rgb[self.ay] / 255 * PLOT
+            rad = s["radius"] / 255 * PLOT
+            ld.ellipse([cx - rad, cy2 - rad, cx + rad, cy2 + rad], fill=(255, 255, 255, 24),
+                       outline=(255, 255, 255, 220), width=2)
+            base = im.crop((PLOT_X, PLOT_Y, PLOT_X + PLOT, PLOT_Y + PLOT)).convert("RGBA")
+            im.paste(Image.alpha_composite(base, layer).convert("RGB"), (PLOT_X, PLOT_Y))
+
+        # Dots: dimmed first, then the rest, then rings.
+        a = s["dots"]
+        dim = s["dim"]
+        measured = s["measured"]
+        rad = 4
+        order = np.argsort(dim > 0.5, kind="stable")[::-1]
+        for p in order:
+            col = self.dot_rgb[p]
+            f = dim[p] * 0.78
+            if f:
+                col = tuple(int(c * (1 - f) + b * f) for c, b in zip(col, (26, 26, 31)))
+            if a < 1:
+                col = tuple(int(c * a + b * (1 - a)) for c, b in zip(col, (26, 26, 31)))
+            x, y = self.dot_x[p], self.dot_y[p]
+            if measured[p]:
+                outline = (230, 230, 230) if dim[p] < 0.5 else (95, 95, 100)
+            else:
+                lum = 0.299 * col[0] + 0.587 * col[1] + 0.114 * col[2]
+                outline = (110, 110, 120) if lum < 60 and f < 0.5 else None
+            d.ellipse([x - rad, y - rad, x + rad, y + rad], fill=col, outline=outline)
+
+        # Boxes: faint structure, then the highlighted ones.
+        for node in s["faint"]:
+            if node not in s["styles"]:
+                d.rectangle(self.node_rect(node), outline=FAINT, width=1)
+        for node, (colour, width) in sorted(s["styles"].items(), key=lambda kv: kv[1][1]):
+            d.rectangle(self.node_rect(node), outline=colour, width=width)
+
+        for p in s["rings"]:
+            x, y = self.dot_x[p], self.dot_y[p]
+            d.ellipse([x - 7, y - 7, x + 7, y + 7], outline=WHITE, width=2)
+        if s["winner"] is not None:
+            x, y = self.dot_x[s["winner"]], self.dot_y[s["winner"]]
+            d.ellipse([x - 11, y - 11, x + 11, y + 11], outline=WIN, width=3)
+
+        if s["cell"]:
+            rgb = s["cell"][1]
+            x, y = self.px(rgb[self.ax]), self.py(rgb[self.ay])
+            d.line([x - 18, y, x - 10, y], fill=WHITE, width=2)
+            d.line([x + 10, y, x + 18, y], fill=WHITE, width=2)
+            d.line([x, y - 18, x, y - 10], fill=WHITE, width=2)
+            d.line([x, y + 10, x, y + 18], fill=WHITE, width=2)
+            d.ellipse([x - 8, y - 8, x + 8, y + 8], fill=rgb, outline=WHITE, width=2)
+
+        # Right: what's happening now.
+        for j, line in enumerate(wrap(d, s["caption"], font(20), PLOT)[:3]):
+            d.text((PLOT_X, PLOT_Y + PLOT + 24 + j * 23), line, font=font(20), fill=TEXT)
+        return im
+
+
+def write_frames(states, render, folder, limit=None):
+    """Render each state and save it as folder/frame_00000.png, frame_00001.png, ...
+    Old frame_*.png files in the folder are removed first. Frames identical to
+    the one before are copied rather than encoded again. Returns the count."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("frame_*.png"):
+        old.unlink()
+    prev_bytes = prev_path = None
+    count = 0
+    for state in states:
+        if limit is not None and count >= limit:
+            break
+        image = render(state)
+        path = folder / f"frame_{count:05d}.png"
+        data = image.tobytes()
+        if data == prev_bytes:
+            shutil.copyfile(prev_path, path)
+        else:
+            image.save(path)
+            prev_bytes, prev_path = data, path
+        count += 1
+    return count
+
+
+def cell_label(rgb):
+    return f"a {color_family(rgb)} cell"

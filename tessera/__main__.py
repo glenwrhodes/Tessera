@@ -11,6 +11,7 @@ from PIL import Image
 
 from . import COPYRIGHT, __version__
 from .grid import cell_averages, cell_size_for, paint_cells
+from .frames import FPS, H, W, SearchScene, cell_label, pick_cells, write_frames
 from .kdtree import KDTree
 from .layout import side_by_side
 from .race import race
@@ -166,6 +167,43 @@ def cmd_mosaic(args):
     return 0
 
 
+def parse_cell(text):
+    try:
+        r, c = (int(v) for v in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"cells look like row,col (got {text!r})")
+    return r, c
+
+
+def cmd_frames(args):
+    tiles = load_tiles(args.tiles, size=160)
+    if len(tiles) == 0:
+        print(f"no pictures found in {args.tiles}", file=sys.stderr)
+        return 1
+    with Image.open(args.picture) as im:
+        picture = im.convert("RGB")
+    pixels = np.asarray(picture)
+    cell = cell_size_for(pixels.shape[1], args.cols)
+    colors = cell_averages(pixels, cell)
+    if args.cells:
+        rows, cols = colors.shape[:2]
+        for r, c in args.cells:
+            if not (0 <= r < rows and 0 <= c < cols):
+                print(f"cell {r},{c} is outside the {rows} x {cols} grid", file=sys.stderr)
+                return 1
+        cells = [(cell_label(colors[r, c]), (r, c)) for r, c in args.cells]
+    else:
+        cells = pick_cells(colors)
+    scene = SearchScene(picture, colors, cell, tiles, cells, k=args.near)
+    t0 = time.perf_counter()
+    count = write_frames(scene.states(), scene.render, args.folder, args.max_frames)
+    print(f"scene 1 (search): {count} frames, {count / FPS:.1f} s at {FPS} fps, {W}x{H} "
+          f"-> {args.folder} (took {time.perf_counter() - t0:.0f} s)")
+    for label, (r, c) in cells:
+        print(f"  cell {r},{c}: {label}, colour {tuple(int(round(v)) for v in colors[r, c])}")
+    return 0
+
+
 def cmd_check(args):
     """Start up, run the pipeline in memory, exit. Never opens a window."""
     # A synthetic picture: left half red, right half blue, 120x60.
@@ -202,6 +240,18 @@ def cmd_check(args):
     tree_i, tree_d = KDTree(points).query(queries, 8)
     brute_i, brute_d = k_nearest_brute(queries, points, 8)
     ok = ok and np.array_equal(tree_i, brute_i) and np.array_equal(tree_d, brute_d)
+
+    # Frame mode: build the search scene on made-up tiles and draw three frames
+    # in memory (nothing is written, nothing is shown).
+    fake = tileset_from_images([Image.new("RGB", (8, 8), tuple(int(v) for v in c))
+                                for c in rng.uniform(0, 255, (200, 3))],
+                               [f"t{i}" for i in range(200)], size=8)
+    pic = Image.fromarray(np.random.default_rng(6).integers(0, 255, (80, 120, 3), dtype=np.uint8))
+    pic_colors = cell_averages(np.asarray(pic), 10)
+    scene = SearchScene(pic, pic_colors, 10, fake, pick_cells(pic_colors)[:2], k=8)
+    states = list(scene.states())
+    frames = [scene.render(states[j]) for j in (0, len(states) // 2, -1)]
+    ok = ok and len(states) > 100 and all(f.size == (W, H) for f in frames)
 
     print(f"Tessera {__version__} check: {'ok' if ok else 'FAILED'} "
           f"({cols}x{rows} cells, {len(tiles)} tiles, mosaic in memory, no window)")
@@ -256,6 +306,17 @@ def main(argv=None):
     r.add_argument("--textbook", action="store_true",
                    help="also time the one-cell-at-a-time tree search")
     r.set_defaults(func=cmd_race)
+
+    f = sub.add_parser("frames", help="draw the video scenes to numbered PNG files (no window)")
+    f.add_argument("folder", help="folder for frame_00000.png ... (old frame_*.png are removed)")
+    f.add_argument("--picture", default="pictures/macaw.jpg", help="default pictures/macaw.jpg")
+    f.add_argument("--tiles", default="photos", help="tile folder (default photos)")
+    f.add_argument("--cols", type=int, default=60, help="cells across (default 60)")
+    f.add_argument("--near", type=int, default=32, help="closest tiles kept per cell (default 32)")
+    f.add_argument("--cells", type=parse_cell, nargs="+", metavar="ROW,COL",
+                   help="cells to follow (default: a red, a yellow, background leaves, the eye)")
+    f.add_argument("--max-frames", type=int, help="stop after this many frames (for quick looks)")
+    f.set_defaults(func=cmd_frames)
 
     c = sub.add_parser("check", help="start up and exit without opening a window")
     c.set_defaults(func=cmd_check)

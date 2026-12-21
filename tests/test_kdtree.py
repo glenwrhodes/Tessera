@@ -71,6 +71,37 @@ class TreeSearchTests(unittest.TestCase):
         self.assertTrue(np.all(idx == 0))
 
 
+class TraceTests(unittest.TestCase):
+    def test_trace_reaches_the_same_answer_as_query(self):
+        rng = np.random.default_rng(6)
+        pts = rng.uniform(0, 255, (800, 3))
+        tree = KDTree(pts)
+        for q in rng.uniform(0, 255, (50, 3)):
+            tr = tree.trace(q, 32)
+            i, d = tree.query(q[None], 32)
+            np.testing.assert_array_equal(tr.ids, i[0])
+            np.testing.assert_array_equal(tr.dists, d[0])
+
+    def test_trace_stages_are_consistent(self):
+        rng = np.random.default_rng(7)
+        pts = rng.uniform(0, 255, (800, 3))
+        tree = KDTree(pts)
+        tr = tree.trace(np.array([200.0, 30, 30]), 32)
+        size = tree.end - tree.start
+        self.assertEqual(tr.path[0], 0)
+        self.assertTrue(size[tr.path[-1]] >= 32)
+        self.assertEqual(tr.seed_measured, size[tr.seed])
+        self.assertEqual(tr.leaf_measured, sum(size[n] for n in tr.leaves))
+        self.assertLess(tr.measured, 800)
+        for level in tr.levels:
+            for node, inside in level:
+                self.assertEqual(inside, tree._box_d2(node, tr.cell) <= tr.radius ** 2 + 1e-9)
+        # Every one of the k closest lies in a surviving leaf, inside the radius.
+        self.assertTrue(np.all(tr.dists <= tr.radius + 1e-9))
+        in_leaves = set(np.concatenate([tree.order[tree.start[n]:tree.end[n]] for n in tr.leaves]))
+        self.assertTrue(set(tr.ids.tolist()) <= in_leaves)
+
+
 class SmallestKTests(unittest.TestCase):
     def test_ties_at_the_cut_go_to_lower_ids(self):
         d2 = np.array([[5.0, 1.0, 5.0, 5.0, np.inf, 0.5]])

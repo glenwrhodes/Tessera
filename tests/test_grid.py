@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from tessera.grid import cell_averages, cell_size_for, paint_cells
+from tessera.grid import cell_averages, cell_box, cell_size_for, paint_cells
 
 
 class GridTests(unittest.TestCase):
@@ -31,6 +31,17 @@ class GridTests(unittest.TestCase):
         avg = cell_averages(pixels, 5)
         self.assertEqual(avg.shape, (2, 2, 3))
         self.assertTrue(np.all(avg == 0))
+
+    def test_cell_box_matches_cell_averages(self):
+        pixels = np.zeros((10, 13, 3), np.uint8)
+        x0, y0, x1, y1 = cell_box(10, 13, 5, 1, 1)
+        self.assertEqual((x0, y0, x1, y1), (6, 5, 11, 10))
+        pixels[y0:y1, x0:x1] = 200
+        avg = cell_averages(pixels, 5)
+        self.assertEqual(avg[1, 1, 0], 200)
+        self.assertEqual(avg.sum(), 600)
+        with self.assertRaises(IndexError):
+            cell_box(10, 13, 5, 2, 0)
 
     def test_too_small_picture_raises(self):
         with self.assertRaises(ValueError):

@@ -28,6 +28,17 @@ def cell_averages(pixels, cell):
     return block.mean(axis=(1, 3))
 
 
+def cell_box(height, width, cell, row, col):
+    """Pixel rectangle (x0, y0, x1, y1) of grid cell (row, col) in a picture of
+    this size, using the same centred crop as cell_averages."""
+    rows, cols = height // cell, width // cell
+    if not (0 <= row < rows and 0 <= col < cols):
+        raise IndexError(f"cell ({row}, {col}) is outside the {rows} x {cols} grid")
+    top, left = (height - rows * cell) // 2, (width - cols * cell) // 2
+    x0, y0 = left + col * cell, top + row * cell
+    return x0, y0, x0 + cell, y0 + cell
+
+
 def paint_cells(colors, cell):
     """Paint each colour as a flat cell x cell square. Returns uint8 pixels."""
     flat = np.clip(np.rint(colors), 0, 255).astype(np.uint8)
