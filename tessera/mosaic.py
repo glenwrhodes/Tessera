@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from .kdtree import smallest_k
+
 
 def match_brute(cell_colors, tile_colors, chunk=4096):
     """For every cell colour, the index of the tile whose average colour is
@@ -15,6 +17,7 @@ def match_brute(cell_colors, tile_colors, chunk=4096):
     tile_colors = np.asarray(tile_colors, np.float64)
     if len(tile_colors) == 0:
         raise ValueError("no tiles to match against")
+    chunk = max(1, min(chunk, BRUTE_BUDGET // len(tile_colors)))
     cells = np.asarray(cell_colors, np.float64)
     flat = cells.reshape(-1, 3)
     out = np.empty(len(flat), np.intp)
@@ -25,14 +28,20 @@ def match_brute(cell_colors, tile_colors, chunk=4096):
     return out.reshape(cells.shape[:-1])
 
 
+BRUTE_BUDGET = 2_000_000     # cell-tile pairs per chunk, to keep memory bounded
+
+
 def k_nearest_brute(cell_colors, tile_colors, k, chunk=2048):
     """The k closest tiles to every cell colour, closest first, comparing each
     cell with every tile. Returns (indices, distances), each ... x k, where
-    ... is the leading shape of cell_colors. k is capped at the tile count."""
+    ... is the leading shape of cell_colors. k is capped at the tile count.
+    Equal distances are ordered by tile index, so the result is exact."""
     tile_colors = np.asarray(tile_colors, np.float64)
     if len(tile_colors) == 0:
         raise ValueError("no tiles to match against")
-    k = max(1, min(k, len(tile_colors)))
+    m = len(tile_colors)
+    k = max(1, min(k, m))
+    chunk = max(1, min(chunk, BRUTE_BUDGET // m))
     cells = np.asarray(cell_colors, np.float64)
     flat = cells.reshape(-1, 3)
     idx = np.empty((len(flat), k), np.intp)
@@ -40,14 +49,10 @@ def k_nearest_brute(cell_colors, tile_colors, k, chunk=2048):
     for start in range(0, len(flat), chunk):
         block = flat[start:start + chunk]
         d2 = ((block[:, None, :] - tile_colors[None, :, :]) ** 2).sum(axis=2)
-        if k < len(tile_colors):
-            part = np.argpartition(d2, k - 1, axis=1)[:, :k]
-        else:
-            part = np.broadcast_to(np.arange(k), d2.shape).copy()
-        pd = np.take_along_axis(d2, part, axis=1)
-        order = np.lexsort((part, pd), axis=-1)       # by distance, then index
-        idx[start:start + chunk] = np.take_along_axis(part, order, axis=1)
-        dist[start:start + chunk] = np.sqrt(np.take_along_axis(pd, order, axis=1))
+        ids = np.broadcast_to(np.arange(m), d2.shape)
+        best_ids, best_d2 = smallest_k(d2, ids, k)
+        idx[start:start + chunk] = best_ids
+        dist[start:start + chunk] = np.sqrt(best_d2)
     lead = cells.shape[:-1]
     return idx.reshape(*lead, k), dist.reshape(*lead, k)
 

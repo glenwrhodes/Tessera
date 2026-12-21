@@ -11,7 +11,9 @@ from PIL import Image
 
 from . import COPYRIGHT, __version__
 from .grid import cell_averages, cell_size_for, paint_cells
+from .kdtree import KDTree
 from .layout import side_by_side
+from .race import race
 from .mosaic import (assemble, color_error, k_nearest_brute, match_brute,
                      near_repeats, pick_spread)
 from .tiles import (FAMILY_ORDER, color_order, contact_sheet, family_counts,
@@ -58,6 +60,44 @@ def cmd_index(args):
     return 0
 
 
+TREE_FROM = 600      # with --search auto, use the k-d tree from this many tiles up
+                     # (measured crossover: brute wins below ~400 tiles, tree above ~800)
+
+
+def cmd_race(args):
+    folder = Path(args.tiles)
+    photos = load_tiles(folder, size=8).colors
+    with Image.open(args.picture) as picture:
+        pixels = np.asarray(picture.convert("RGB"))
+    made_up = np.random.default_rng(2026).uniform(0, 255, (args.big, 3))
+    cases = []
+    for cols in args.cols:
+        cells = cell_averages(pixels, cell_size_for(pixels.shape[1], cols))
+        cases.append((cells, photos, f"{len(photos)} photos"))
+    cells = cell_averages(pixels, cell_size_for(pixels.shape[1], max(args.cols)))
+    cases.append((cells, made_up, f"{args.big:,} made-up"))
+
+    print(f"Race: k = {args.k} nearest tiles per cell, best of {args.repeats} "
+          f"alternating runs (anything over 10 s runs once)\n")
+    head = f"{'cells':>16}  {'tiles':>17}  {'brute':>9}  {'tree':>9}  {'build':>7}"
+    head += f"  {'textbook':>9}" if args.textbook else ""
+    print(head + f"  {'winner':>14}  same tiles")
+    fmt = lambda s: f"{s * 1000:,.0f} ms" if s < 10 else f"{s:,.1f} s"
+    all_same = True
+    for cells, tiles, label in cases:
+        r = race(cells, tiles, args.k, args.repeats, args.textbook)
+        all_same &= r["same"]
+        grid = f"{cells.shape[1]} x {cells.shape[0]} = {cells.shape[0] * cells.shape[1]:,}"
+        tree_total = r["tree"] + r["build"]
+        ratio = r["brute"] / tree_total
+        winner = (f"tree {ratio:.1f}x" if ratio >= 1.1 else
+                  f"brute {1 / ratio:.1f}x" if ratio <= 1 / 1.1 else "tie")
+        line = f"{grid:>16}  {label:>17}  {fmt(r['brute']):>9}  {fmt(r['tree']):>9}  {fmt(r['build']):>7}"
+        line += f"  {fmt(r['textbook']):>9}" if args.textbook else ""
+        print(line + f"  {winner:>14}  {'yes' if r['same'] else 'NO'}")
+    return 0 if all_same else 1
+
+
 def cmd_mosaic(args):
     src, folder = Path(args.picture), Path(args.tiles)
     tiles = load_tiles(folder, size=args.tile)
@@ -70,15 +110,20 @@ def cmd_mosaic(args):
     colors = cell_averages(pixels, cell)
 
     rows, cols = colors.shape[:2]
+    search = args.search
+    if search == "auto":
+        search = "tree" if len(tiles) >= TREE_FROM else "brute"
+    k = 1 if args.spread == 0 else args.near
     t0 = time.perf_counter()
-    if args.spread == 0:
-        choice, fallbacks = match_brute(colors, tiles.colors), 0
-        how = "closest only"
+    if search == "tree":
+        candidates, _ = KDTree(tiles.colors).query(colors, k)
     else:
-        candidates, _ = k_nearest_brute(colors, tiles.colors, args.near)
-        choice, fallbacks = pick_spread(candidates, args.spread)
-        how = f"closest {args.near}, no repeat within {args.spread} cells"
-    match_ms = (time.perf_counter() - t0) * 1000
+        candidates, _ = k_nearest_brute(colors, tiles.colors, k)
+    t1 = time.perf_counter()
+    choice, fallbacks = pick_spread(candidates, args.spread)
+    t2 = time.perf_counter()
+    how = ("closest only" if args.spread == 0
+           else f"closest {args.near}, no repeat within {args.spread} cells")
 
     image = Image.fromarray(assemble(tiles.images, choice))
     out_path = Path(args.out) if args.out else Path("out") / f"{src.stem}_mosaic.png"
@@ -88,7 +133,9 @@ def cmd_mosaic(args):
     used = Counter(choice.ravel().tolist())
     print(f"{src.name}: {cols} x {rows} cells, {len(tiles)} tiles at {args.tile}px "
           f"-> {out_path} ({image.width}x{image.height})")
-    print(f"matching (brute force, {how}): {match_ms:.1f} ms"
+    search_name = "k-d tree" if search == "tree" else "brute force"
+    print(f"matching ({how}): search by {search_name} {(t1 - t0) * 1000:.0f} ms, "
+          f"repeat rule {(t2 - t1) * 1000:.0f} ms"
           + (f", {fallbacks} cells had to repeat" if fallbacks else ""))
     print(f"different tiles used: {len(used)} of {len(tiles)}")
     print("most used: " + ", ".join(f"{tiles.names[i]} x{n}" for i, n in used.most_common(5)))
@@ -149,6 +196,13 @@ def cmd_check(args):
     spread, fallbacks = pick_spread(candidates, 2)
     ok = ok and fallbacks == 0 and near_repeats(spread, 2) == 0
 
+    # The k-d tree must pick exactly what brute force picks.
+    rng = np.random.default_rng(5)
+    points, queries = rng.uniform(0, 255, (3000, 3)), rng.uniform(0, 255, (40, 50, 3))
+    tree_i, tree_d = KDTree(points).query(queries, 8)
+    brute_i, brute_d = k_nearest_brute(queries, points, 8)
+    ok = ok and np.array_equal(tree_i, brute_i) and np.array_equal(tree_d, brute_d)
+
     print(f"Tessera {__version__} check: {'ok' if ok else 'FAILED'} "
           f"({cols}x{rows} cells, {len(tiles)} tiles, mosaic in memory, no window)")
     return 0 if ok else 1
@@ -185,8 +239,23 @@ def main(argv=None):
                    help="no photo repeats within this many cells; 0 = closest tile only (default 3)")
     m.add_argument("--compare", action="store_true",
                    help="also write <out>_compare.png (closest-only vs this) and print the colour cost")
+    m.add_argument("--search", choices=["auto", "brute", "tree"], default="auto",
+                   help=f"how to find the nearest tiles; auto = k-d tree from {TREE_FROM} tiles up")
     m.add_argument("--out", help="output PNG (default out/<name>_mosaic.png)")
     m.set_defaults(func=cmd_mosaic)
+
+    r = sub.add_parser("race", help="race brute force against the k-d tree")
+    r.add_argument("picture")
+    r.add_argument("tiles", help="folder of tile pictures")
+    r.add_argument("--cols", type=int, nargs="+", default=[60, 240],
+                   help="grid widths to race with the photos (default 60 240)")
+    r.add_argument("--big", type=int, default=50_000,
+                   help="size of the made-up tile set, raced at the widest grid (default 50000)")
+    r.add_argument("--k", type=int, default=32, help="nearest tiles per cell (default 32)")
+    r.add_argument("--repeats", type=int, default=3, help="runs per contender (default 3)")
+    r.add_argument("--textbook", action="store_true",
+                   help="also time the one-cell-at-a-time tree search")
+    r.set_defaults(func=cmd_race)
 
     c = sub.add_parser("check", help="start up and exit without opening a window")
     c.set_defaults(func=cmd_check)
