@@ -536,6 +536,105 @@ class ZoomScene:
         return im
 
 
+CURSOR = [(0, 0), (0, 25), (6, 19), (11, 30), (16, 28), (11, 17), (19, 17)]
+
+
+class ViewerScene:
+    """Scene 3: the viewer, driven by a scripted mouse through the same
+    ViewerController the window uses. The cursor is drawn in.
+
+    beak: (x, y) in cells, where the mouse scrolls in.
+    """
+
+    def __init__(self, controller, beak, zoom_to=48.0):
+        self.ctl = controller
+        self.beak = beak
+        self.zoom_to = zoom_to
+        self.times = {"quick": [], "sharp": []}
+        self.card = None
+
+    def states(self):
+        ctl = self.ctl
+        frame_no = [0]
+        cursor = [W * 0.86, H * 0.86]
+        pressed = [False]
+
+        def now():
+            return frame_no[0] / FPS
+
+        def emit():
+            state = dict(now=now(), cursor=tuple(cursor), pressed=pressed[0])
+            frame_no[0] += 1
+            return state
+
+        def hold(secs):
+            for _ in range(seconds(secs)):
+                yield emit()
+
+        def glide(to, secs):
+            start, n = tuple(cursor), seconds(secs)
+            for i in range(1, n + 1):
+                e = smoother(i / n)
+                cursor[:] = [start[0] + (to[0] - start[0]) * e, start[1] + (to[1] - start[1]) * e]
+                if pressed[0]:
+                    ctl.drag(cursor[0], cursor[1], now())
+                yield emit()
+
+        yield from hold(1.2)                                   # the whole picture
+        yield from glide(ctl.to_screen(*self.beak), 1.4)       # to the beak
+        yield from hold(0.4)
+        n = seconds(2.6)                                       # scroll in, mouse still
+        steps = math.log(self.zoom_to / ctl.zoom) / math.log(1.25) / n
+        for _ in range(n):
+            ctl.scroll(cursor[0], cursor[1], steps, now())
+            yield emit()
+        yield from hold(1.1)                                   # settles, sharpens
+        start = (cursor[0] + 140, H * 0.84)                    # drag up along the beak
+        yield from glide(start, 0.6)
+        ctl.press(cursor[0], cursor[1], now())
+        pressed[0] = True
+        yield from glide((start[0] - 70, H * 0.2), 3.0)
+        ctl.release(cursor[0], cursor[1], now())
+        pressed[0] = False
+        yield from hold(0.8)
+        r, c = ctl.cell_at(W * 0.42, H * 0.52)                 # click a photo
+        yield from glide(ctl.to_screen(c + 0.5, r + 0.5), 0.9)
+        ctl.press(cursor[0], cursor[1], now())
+        ctl.release(cursor[0], cursor[1], now())
+        self.card = ctl.card_info(*ctl.selected) if ctl.selected else None
+        yield from hold(3.6)
+        n = seconds(1.6)                                       # scroll back out a little
+        for _ in range(n):
+            ctl.scroll(cursor[0], cursor[1], -0.12, now())
+            yield emit()
+        yield from hold(0.5)
+        ctl.double_click(cursor[0], cursor[1], now())          # and home
+        yield from hold(2.2)
+
+    def render(self, s):
+        image, info = self.ctl.render(s["now"])
+        if not info["cached"]:
+            self.times["quick" if info["quick"] else "sharp"].append(info["ms"])
+        image = image.copy()
+        d = ImageDraw.Draw(image)
+        small = dict(font=font(15), stroke_width=2, stroke_fill=(0, 0, 0))
+        d.text((16, 12), "Tessera viewer: scroll zooms toward the mouse, drag pans, click a photo, "
+               "double-click for the whole picture", fill=(225, 225, 225), **small)
+        zoom = info["zoom"]
+        line = (f"zoom {info['zoom_x']:,.1f}x   one photo = {zoom:,.0f} px   tiles drawn "
+                f"{info['tiles']:,}   {'quick draw (moving)' if info['quick'] else 'sharp'}")
+        if zoom > self.ctl.view.full:
+            line += f"   (photo enlarged {zoom / self.ctl.view.full:.1f}x past its {self.ctl.view.full} px)"
+        d.text((16, H - 30), line, fill=(225, 225, 225), **small)
+        d.text((W - 16, H - 30), COPYRIGHT, fill=(170, 170, 170), anchor="ra", **small)
+        x, y = s["cursor"]
+        if s["pressed"]:
+            d.ellipse([x - 14, y - 14, x + 14, y + 14], outline=(255, 210, 60), width=2)
+        d.polygon([(x + px, y + py) for px, py in CURSOR], fill=(255, 255, 255), outline=(0, 0, 0),
+                  width=2)
+        return image
+
+
 def write_frames(states, render, folder, limit=None):
     """Render each state and save it as folder/frame_00000.png, frame_00001.png, ...
     Old frame_*.png files in the folder are removed first. Frames identical to

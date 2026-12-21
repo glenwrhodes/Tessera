@@ -11,9 +11,10 @@ from PIL import Image
 
 from . import COPYRIGHT, __version__
 from .grid import cell_averages, cell_size_for, paint_cells
-from .frames import (FPS, H, W, SearchScene, ZoomScene, cell_label, cell_point, pick_cells,
-                     write_frames)
+from .frames import (FPS, H, W, SearchScene, ViewerScene, ZoomScene, cell_label, cell_point,
+                     pick_cells, write_frames)
 from .grid import cell_box
+from .viewer import ViewerController, run_window
 from .viewport import MosaicView
 from .kdtree import KDTree
 from .layout import side_by_side
@@ -169,16 +170,63 @@ def parse_cell(text):
     return r, c
 
 
+def build_big_view(picture, tiles, cols, near=32):
+    """Match the picture at `cols` across and wrap it in a MosaicView.
+    Returns (view, cell colours, cell size, seconds matching, seconds copies)."""
+    pixels = np.asarray(picture)
+    cell = cell_size_for(pixels.shape[1], cols)
+    colors = cell_averages(pixels, cell)
+    t0 = time.perf_counter()
+    choice, _, _ = choose_tiles(colors, tiles.colors, near)
+    t1 = time.perf_counter()
+    view = MosaicView(choice, tiles.images)
+    return view, colors, cell, t1 - t0, time.perf_counter() - t1
+
+
+def frames_viewer(args, picture, tiles):
+    w, h = picture.size
+    view, colors, cell, t_match, t_copies = build_big_view(picture, tiles, args.cols or 240, args.near)
+    ctl = ViewerController(view, tiles, colors, W, H)
+    # The macaw's beak: from the pale upper mandible down toward the tip.
+    beak = cell_point((0.222 * w, 0.25 * h), h, w, cell)
+    scene = ViewerScene(ctl, beak)
+    count = write_frames(scene.states(), scene.render, args.folder, args.max_frames)
+    quick, sharp = (np.array(scene.times[k]) for k in ("quick", "sharp"))
+    print(f"scene 3 (viewer): {count} frames, {count / FPS:.1f} s at {FPS} fps, {W}x{H} -> {args.folder}")
+    print(f"  matching {t_match:.1f} s, tile copies {t_copies:.1f} s")
+    print(f"  frame time while moving (quick draw): median {np.median(quick):.0f} ms, "
+          f"slowest {quick.max():.0f} ms over {len(quick)} frames")
+    print(f"  frame time once still (sharp draw):  median {np.median(sharp):.0f} ms, "
+          f"slowest {sharp.max():.0f} ms over {len(sharp)} redraws; other still frames reuse the last picture")
+    if scene.card:
+        c = scene.card
+        print(f"  clicked cell {c['row']},{c['col']}: {c['name']}, photo {c['tile_rgb']} vs cell "
+              f"{c['cell_rgb']}, {c['distance']:.1f} apart")
+    return 0
+
+
+def cmd_view(args):
+    tiles = load_tiles(args.tiles, size=args.photo_size)
+    if len(tiles) == 0:
+        print(f"no pictures found in {args.tiles}", file=sys.stderr)
+        return 1
+    with Image.open(args.picture) as im:
+        picture = im.convert("RGB")
+    width, height = (int(v) for v in args.size.lower().split("x"))
+    print("matching and building tile copies...")
+    view, colors, _, t_match, t_copies = build_big_view(picture, tiles, args.cols, args.near)
+    print(f"ready in {t_match + t_copies:.1f} s: scroll to zoom, drag to pan, click a photo, "
+          f"double-click or 0 for the whole picture")
+    run_window(ViewerController(view, tiles, colors, width, height))
+    return 0
+
+
 def frames_zoom(args, picture, tiles):
     pixels = np.asarray(picture)
     h, w = pixels.shape[:2]
-    cell = cell_size_for(w, args.cols or 240)
-    colors = cell_averages(pixels, cell)
-    t0 = time.perf_counter()
-    choice, _, _ = choose_tiles(colors, tiles.colors, args.near)
-    t1 = time.perf_counter()
-    view = MosaicView(choice, tiles.images)
-    t2 = time.perf_counter()
+    view, colors, cell, m_secs, c_secs = build_big_view(picture, tiles, args.cols or 240, args.near)
+    choice = view.choice
+    t0, t1, t2 = 0.0, m_secs, m_secs + c_secs
 
     # Dive targets: the eye and a yellow feather, found on the 60-across grid.
     coarse = cell_size_for(w, 60)
@@ -234,6 +282,8 @@ def cmd_frames(args):
         picture = im.convert("RGB")
     if args.scene == "zoom":
         return frames_zoom(args, picture, tiles)
+    if args.scene == "viewer":
+        return frames_viewer(args, picture, tiles)
     pixels = np.asarray(picture)
     cell = cell_size_for(pixels.shape[1], args.cols or 60)
     colors = cell_averages(pixels, cell)
@@ -312,6 +362,18 @@ def cmd_check(args):
     ok = ok and wide.size == close.size == (W, H)
     ok = ok and wide_info["tiles"] == 1200 and close_info["tiles"] <= 16
 
+    # The viewer controller: zoom toward a point, click a photo, draw.
+    fake_cells = np.random.default_rng(8).uniform(0, 255, (30, 40, 3))
+    ctl = ViewerController(view, fake, fake_cells, 640, 400)
+    before = ctl.to_world(100, 80)
+    ctl.scroll(100, 80, 6, now=1.0)
+    ok = ok and np.allclose(ctl.to_world(100, 80), before)
+    quick_img, quick_info = ctl.render(1.05)          # just after moving: quick
+    ctl.press(320, 200, 2.0)
+    ok = ok and ctl.release(320, 200, 2.0) == "click" and ctl.selected is not None
+    sharp_img, sharp_info = ctl.render(3.0)           # still, with a card: sharp
+    ok = ok and quick_info["quick"] and not sharp_info["quick"] and sharp_img.size == (640, 400)
+
     print(f"Tessera {__version__} check: {'ok' if ok else 'FAILED'} "
           f"({cols}x{rows} cells, {len(tiles)} tiles, mosaic in memory, no window)")
     return 0 if ok else 1
@@ -374,8 +436,9 @@ def main(argv=None):
     f.add_argument("folder", help="folder for frame_00000.png ... (old frame_*.png are removed)")
     f.add_argument("--picture", default="pictures/macaw.jpg", help="default pictures/macaw.jpg")
     f.add_argument("--tiles", default="photos", help="tile folder (default photos)")
-    f.add_argument("--scene", choices=["search", "zoom"], default="search",
-                   help="search: how the k-d tree finds a tile; zoom: fly into the big mosaic")
+    f.add_argument("--scene", choices=["search", "zoom", "viewer"], default="search",
+                   help="search: how the k-d tree finds a tile; zoom: fly into the big mosaic; "
+                        "viewer: the viewer driven by a scripted mouse")
     f.add_argument("--cols", type=int, help="cells across (default 60 for search, 240 for zoom)")
     f.add_argument("--photo-size", type=int, default=160,
                    help="size the photos are loaded at (default 160, their full size)")
@@ -384,6 +447,15 @@ def main(argv=None):
                    help="cells to follow (default: a red, a yellow, background leaves, the eye)")
     f.add_argument("--max-frames", type=int, help="stop after this many frames (for quick looks)")
     f.set_defaults(func=cmd_frames)
+
+    v = sub.add_parser("view", help="open the zoomable viewer window")
+    v.add_argument("--picture", default="pictures/macaw.jpg", help="default pictures/macaw.jpg")
+    v.add_argument("--tiles", default="photos", help="tile folder (default photos)")
+    v.add_argument("--cols", type=int, default=240, help="cells across (default 240)")
+    v.add_argument("--near", type=int, default=32, help="closest tiles kept per cell (default 32)")
+    v.add_argument("--photo-size", type=int, default=160, help="photo size to load (default 160)")
+    v.add_argument("--size", default="1400x860", help="window size (default 1400x860)")
+    v.set_defaults(func=cmd_view)
 
     c = sub.add_parser("check", help="start up and exit without opening a window")
     c.set_defaults(func=cmd_check)

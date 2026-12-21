@@ -74,9 +74,11 @@ class MosaicView:
     def grout_alpha(self, zoom):
         return smoothstep(*GROUT_FADE, zoom) if self.styled is not None else 0.0
 
-    def render(self, cx, cy, zoom, width, height):
+    def render(self, cx, cy, zoom, width, height, resample=Image.Resampling.LANCZOS,
+               crossfade=True):
         """Draw the window centred on (cx, cy) cells at `zoom` px per cell.
-        Returns (PIL image, info dict)."""
+        A cheaper filter and crossfade=False make a quicker, slightly rougher
+        frame. Returns (PIL image, info dict)."""
         out = Image.new("RGB", (width, height), self.background)
         half_w, half_h = width / 2 / zoom, height / 2 / zoom
         wx0, wx1, wy0, wy1 = cx - half_w, cx + half_w, cy - half_h, cy + half_h
@@ -102,7 +104,7 @@ class MosaicView:
         def resized(images, lv):
             block = self._assemble(images[lv], cells)
             box = ((vx0 - c0) * lv, (vy0 - r0) * lv, (vx1 - c0) * lv, (vy1 - r0) * lv)
-            return Image.fromarray(block).resize(size, Image.Resampling.LANCZOS, box=box)
+            return Image.fromarray(block).resize(size, resample, box=box)
 
         def draw(lv):
             # Resizing is linear, so blending after the resize (on the small,
@@ -116,7 +118,7 @@ class MosaicView:
         part = draw(level)
         # Just below a switch to the next bigger copy, fade towards it, so the
         # switch itself is invisible.
-        mix = smoothstep(SWITCH_FADE, 1.0, zoom / level) if level < self.full else 0.0
+        mix = smoothstep(SWITCH_FADE, 1.0, zoom / level) if level < self.full and crossfade else 0.0
         if mix > 0:
             bigger = self.sizes[self.sizes.index(level) - 1]
             part = Image.blend(part, draw(bigger), mix)
