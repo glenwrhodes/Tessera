@@ -457,6 +457,11 @@ class SearchScene:
         return im
 
 
+def smoothstep(lo, hi, x):
+    t = min(1.0, max(0.0, (x - lo) / (hi - lo)))
+    return t * t * (3 - 2 * t)
+
+
 def smoother(t):
     return t * t * t * (t * (6 * t - 15) + 10)
 
@@ -633,6 +638,187 @@ class ViewerScene:
         d.polygon([(x + px, y + py) for px, py in CURSOR], fill=(255, 255, 255), outline=(0, 0, 0),
                   width=2)
         return image
+
+
+def launch_schedule(n, start=1.5, singles=6, single_gap=0.45, single_flight=1.6,
+                    flood_end=10.0, flood_flight=0.9):
+    """When each of n copies takes off, and how long it flies. The first
+    `singles` go one at a time; the rest launch at a steadily rising rate
+    (the k-th of m leaves at sqrt(k/m) of the way through the flood).
+    Returns (launch times, flight durations)."""
+    launch, flight = np.empty(n), np.empty(n)
+    k = min(singles, n)
+    launch[:k] = start + single_gap * np.arange(k)
+    flight[:k] = single_flight
+    m = n - k
+    if m:
+        flood_start = start + single_gap * k
+        launch[k:] = flood_start + (flood_end - flood_start) * np.sqrt(np.arange(1, m + 1) / m)
+        flight[k:] = flood_flight
+    return launch, flight
+
+
+class BuildScene:
+    """Scene 4: the colour-sorted wall of photos, then copies flying to their
+    cells until the mosaic is complete; grout fades in; hold."""
+
+    def __init__(self, choice, cell_colors, tiles, seed=7, grout_fade=0.8, hold=2.0):
+        from .look import style_tiles
+        from .mosaic import assemble
+        from .tiles import color_order
+        from .viewport import shrink_all
+
+        self.choice = np.asarray(choice)
+        rows, cols = self.choice.shape
+        n_tiles = len(tiles)
+        # The wall: photos in colour order, slots as big as will fill the frame.
+        best = max(range(1, n_tiles + 1),
+                   key=lambda c: min(W / c, H / math.ceil(n_tiles / c)))
+        self.wall_cols = best
+        self.wall_rows = math.ceil(n_tiles / best)
+        self.slot = int(min(W / self.wall_cols, H / self.wall_rows))
+        wx0 = (W - self.wall_cols * self.slot) // 2
+        wy0 = (H - self.wall_rows * self.slot) // 2
+        slot_of = np.empty(n_tiles, np.intp)
+        slot_of[color_order(tiles.colors)] = np.arange(n_tiles)
+        self.wall_xy = np.stack([wx0 + (slot_of % self.wall_cols) * self.slot,
+                                 wy0 + (slot_of // self.wall_cols) * self.slot], axis=1)
+        wall_tiles = shrink_all(tiles.images, self.slot)
+        self.wall = Image.new("RGB", (W, H), BG)
+        for t in range(n_tiles):
+            self.wall.paste(Image.fromarray(wall_tiles[t]), tuple(int(v) for v in self.wall_xy[t]))
+        self.blank = Image.new("RGB", (W, H), BG)
+
+        # The mosaic: whole-pixel cells so landed photos never leave seams.
+        self.cell = int(min(W // cols, H // rows))
+        self.ox, self.oy = (W - cols * self.cell) // 2, (H - rows * self.cell) // 2
+        self.rect = (self.ox, self.oy, self.ox + cols * self.cell, self.oy + rows * self.cell)
+        plain = shrink_all(tiles.images, self.cell)
+        styled = shrink_all(np.concatenate([style_tiles(tiles.images[i:i + 64])
+                                            for i in range(0, n_tiles, 64)]), self.cell)
+        self.small = plain
+        self.final_plain = Image.fromarray(assemble(plain, self.choice))
+        self.final_styled = Image.fromarray(assemble(styled, self.choice))
+        self.flyers = shrink_all(tiles.images, min(tiles.images.shape[1], 2 * self.slot))
+        self._sized = {}
+
+        # Who flies when: six singles of different colours first, then the rest
+        # leave the wall roughly in its colour order (with some jitter), so the
+        # bird assembles colour by colour: reds to the body, then on round.
+        rng = np.random.default_rng(seed)
+        shuffled = list(rng.permutation(rows * cols))
+        firsts = []
+        for family in ("red", "green", "yellow", "blue", "white", "black"):
+            for idx in shuffled:
+                if idx not in firsts and color_family(cell_colors.reshape(-1, 3)[idx]) == family:
+                    firsts.append(idx)
+                    break
+        rest = np.setdiff1d(np.arange(rows * cols), firsts)
+        key = slot_of[self.choice.reshape(-1)[rest]] / n_tiles + rng.uniform(-0.1, 0.1, len(rest))
+        self.order = np.concatenate([np.array(firsts, np.intp), rest[np.argsort(key)]])
+        self.singles = len(firsts)
+        self.launch, self.flight = launch_schedule(len(self.order), singles=self.singles)
+        self.land = self.launch + self.flight
+        r, c = np.divmod(self.order, cols)
+        self.dst = np.stack([self.ox + c * self.cell, self.oy + r * self.cell], axis=1).astype(float)
+        self.tile = self.choice.reshape(-1)[self.order]
+        self.src = self.wall_xy[self.tile].astype(float)
+        self.grout_start = float(self.land.max()) + 0.25
+        self.grout_end = self.grout_start + grout_fade
+        self.duration = self.grout_end + hold
+        self._reset_layer()
+
+    def _reset_layer(self):
+        self.layer = Image.new("RGB", (self.rect[2] - self.rect[0], self.rect[3] - self.rect[1]), BG)
+        self.mask = Image.new("L", self.layer.size, 0)
+        self.landed = 0
+        self.layer_time = -1.0
+
+    def flyer(self, tile, size):
+        key = (tile, size)
+        if key not in self._sized:
+            self._sized[key] = Image.fromarray(self.flyers[tile]).resize(
+                (size, size), Image.Resampling.BILINEAR)
+        return self._sized[key]
+
+    def states(self):
+        for f in range(seconds(self.duration)):
+            yield dict(t=f / FPS)
+
+    def render(self, s):
+        t = s["t"]
+        if t < self.layer_time:
+            self._reset_layer()
+        self.layer_time = t
+        # Land everything whose flight has ended, onto the mosaic layer.
+        while self.landed < len(self.order) and self.land[self.landed_order()] <= t:
+            i = self.landed_order()
+            x, y = (int(v) - o for v, o in zip(self.dst[i], (self.ox, self.oy)))
+            self.layer.paste(Image.fromarray(self.small[self.tile[i]]), (x, y))
+            self.mask.paste(255, (x, y, x + self.cell, y + self.cell))
+            self.landed += 1
+        done = self.landed / len(self.order)
+
+        # The wall: full at first, dimming once copies start to leave, gone at the end.
+        start = self.launch[0]
+        wall_a = 1.0 - 0.45 * smoothstep(start - 0.3, start + 1.5, t)
+        wall_a *= 1.0 - smoothstep(0.35, 1.0, done)
+        im = Image.blend(self.blank, self.wall, wall_a) if wall_a < 1 else self.wall.copy()
+        canvas_a = 0.72 * smoothstep(start - 0.3, start + 1.2, t)
+        if canvas_a > 0:                                    # the darker patch the bird forms on
+            area = im.crop(self.rect)
+            im.paste(Image.blend(area, Image.new("RGB", area.size, BG), canvas_a), self.rect[:2])
+
+        if t >= self.grout_start:
+            g = smoothstep(self.grout_start, self.grout_end, t)
+            im.paste(Image.blend(self.final_plain, self.final_styled, g), self.rect[:2])
+        else:
+            im.paste(self.layer, self.rect[:2], self.mask)
+
+        # Copies in flight, earliest first so later ones pass over them.
+        d = ImageDraw.Draw(im)
+        flying = np.flatnonzero((self.launch <= t) & (t < self.land))
+        for i in flying:
+            e = smoother((t - self.launch[i]) / self.flight[i])
+            (sx, sy), (ex, ey) = self.src[i], self.dst[i]
+            dist = math.hypot(ex - sx, ey - sy)
+            mx, my = (sx + ex) / 2, (sy + ey) / 2 - 0.25 * dist   # arc upward: lift off
+            x = (1 - e) ** 2 * sx + 2 * (1 - e) * e * mx + e ** 2 * ex
+            y = (1 - e) ** 2 * sy + 2 * (1 - e) * e * my + e ** 2 * ey
+            single = i < self.singles
+            if single:     # the first few: big, outlined and shadowed, easy to follow
+                base = self.slot + (self.cell - self.slot) * e
+                size = base * (1 + 1.1 * math.sin(math.pi * e))
+            else:          # the flood: shrinks to cell size early, barely swells
+                base = self.slot + (self.cell - self.slot) * smoother(min(1.0, e / 0.6))
+                size = base * (1 + 0.12 * math.sin(math.pi * e))
+            size = max(1, round(size))
+            grow = (size - base) / 2
+            px, py = round(x - grow), round(y - grow)
+            if single:
+                lift = round(10 * math.sin(math.pi * e))
+                d.rectangle([px + lift, py + lift, px + lift + size, py + lift + size], fill=(6, 6, 8))
+                d.rectangle([px - 2, py - 2, px + size + 1, py + size + 1], fill=(245, 245, 245))
+            im.paste(self.flyer(self.tile[i], size), (px, py))
+
+        small = dict(font=font(15), stroke_width=2, stroke_fill=(0, 0, 0))
+        d.text((W - 16, H - 30), COPYRIGHT, fill=(170, 170, 170), anchor="ra", **small)
+        # The header fades out with the grout coming in, so the held shot is clean.
+        header_a = 1.0 - smoothstep(self.grout_start, self.grout_end, t)
+        if header_a > 0:
+            clean = im.copy() if header_a < 1 else None
+            placed = int((self.land <= t).sum())
+            d.text((16, 12), f"Tessera: {len(self.order):,} copies of {len(self.small)} photos "
+                   f"finding their places   |   placed {placed:,}", fill=(225, 225, 225), **small)
+            if clean is not None:
+                im = Image.blend(clean, im, header_a)
+        return im
+
+    def landed_order(self):
+        """Index (into self.order) of the next copy to land."""
+        if not hasattr(self, "_by_landing"):
+            self._by_landing = np.argsort(self.land, kind="stable")
+        return self._by_landing[self.landed]
 
 
 def write_frames(states, render, folder, limit=None):

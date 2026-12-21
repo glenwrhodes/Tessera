@@ -11,8 +11,8 @@ from PIL import Image
 
 from . import COPYRIGHT, __version__
 from .grid import cell_averages, cell_size_for, paint_cells
-from .frames import (FPS, H, W, SearchScene, ViewerScene, ZoomScene, cell_label, cell_point,
-                     pick_cells, write_frames)
+from .frames import (FPS, H, W, BuildScene, SearchScene, ViewerScene, ZoomScene, cell_label,
+                     cell_point, pick_cells, write_frames)
 from .grid import cell_box
 from .viewer import ViewerController, run_window
 from .viewport import MosaicView
@@ -205,6 +205,22 @@ def frames_viewer(args, picture, tiles):
     return 0
 
 
+def frames_build(args, picture, tiles):
+    pixels = np.asarray(picture)
+    colors = cell_averages(pixels, cell_size_for(pixels.shape[1], args.cols or 60))
+    choice, _, _ = choose_tiles(colors, tiles.colors, args.near)
+    scene = BuildScene(choice, colors, tiles)
+    t0 = time.perf_counter()
+    count = write_frames(scene.states(), scene.render, args.folder, args.max_frames)
+    rows, cols = choice.shape
+    print(f"scene 4 (build): {count} frames, {count / FPS:.1f} s at {FPS} fps, {W}x{H} -> {args.folder} "
+          f"({(time.perf_counter() - t0) / max(count, 1) * 1000:.0f} ms per frame)")
+    print(f"  wall: {scene.wall_cols} x {scene.wall_rows} slots of {scene.slot} px; mosaic {cols} x {rows} "
+          f"cells of {scene.cell} px; last copy lands at {scene.land.max():.1f} s, grout by "
+          f"{scene.grout_end:.1f} s")
+    return 0
+
+
 def cmd_view(args):
     tiles = load_tiles(args.tiles, size=args.photo_size)
     if len(tiles) == 0:
@@ -284,6 +300,8 @@ def cmd_frames(args):
         return frames_zoom(args, picture, tiles)
     if args.scene == "viewer":
         return frames_viewer(args, picture, tiles)
+    if args.scene == "build":
+        return frames_build(args, picture, tiles)
     pixels = np.asarray(picture)
     cell = cell_size_for(pixels.shape[1], args.cols or 60)
     colors = cell_averages(pixels, cell)
@@ -436,10 +454,12 @@ def main(argv=None):
     f.add_argument("folder", help="folder for frame_00000.png ... (old frame_*.png are removed)")
     f.add_argument("--picture", default="pictures/macaw.jpg", help="default pictures/macaw.jpg")
     f.add_argument("--tiles", default="photos", help="tile folder (default photos)")
-    f.add_argument("--scene", choices=["search", "zoom", "viewer"], default="search",
+    f.add_argument("--scene", choices=["search", "zoom", "viewer", "build"], default="search",
                    help="search: how the k-d tree finds a tile; zoom: fly into the big mosaic; "
-                        "viewer: the viewer driven by a scripted mouse")
-    f.add_argument("--cols", type=int, help="cells across (default 60 for search, 240 for zoom)")
+                        "viewer: the viewer driven by a scripted mouse; build: photos fly from "
+                        "the colour-sorted wall into the mosaic")
+    f.add_argument("--cols", type=int,
+                   help="cells across (default 60 for search and build, 240 for zoom and viewer)")
     f.add_argument("--photo-size", type=int, default=160,
                    help="size the photos are loaded at (default 160, their full size)")
     f.add_argument("--near", type=int, default=32, help="closest tiles kept per cell (default 32)")

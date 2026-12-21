@@ -5,8 +5,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-from tessera.frames import (H, PLOT, W, SearchScene, font, ordinal, pick_cells, wrap,
-                            write_frames)
+from tessera.frames import (H, PLOT, W, BuildScene, SearchScene, font, launch_schedule,
+                            ordinal, pick_cells, wrap, write_frames)
 from tessera.grid import cell_averages
 from tessera.tiles import tileset_from_images
 
@@ -62,6 +62,32 @@ class FrameTests(unittest.TestCase):
             self.assertEqual(scene.render(states[j]).size, (W, H))
         self.assertEqual(states[-1]["checks"][0] + states[-1]["checks"][1],
                          scene.tree.trace(scene.cell_colors[scene.cells[-1][1]], 16).measured)
+
+
+class BuildSceneTests(unittest.TestCase):
+    def test_launch_schedule_singles_then_a_rising_flood(self):
+        launch, flight = launch_schedule(500, start=1.0, singles=5, single_gap=0.5, flood_end=8.0)
+        self.assertTrue(np.all(np.diff(launch) >= 0))
+        np.testing.assert_allclose(launch[:5], [1.0, 1.5, 2.0, 2.5, 3.0])
+        gaps = np.diff(launch[5:])
+        self.assertGreater(gaps[:50].mean(), 5 * gaps[-50:].mean())   # the rate keeps rising
+        self.assertAlmostEqual(launch[-1], 8.0)
+
+    def test_starts_on_the_wall_and_ends_on_the_finished_mosaic(self):
+        rng = np.random.default_rng(3)
+        tiles = tileset_from_images([Image.new("RGB", (16, 16), tuple(int(v) for v in c))
+                                     for c in rng.uniform(0, 255, (60, 3))],
+                                    [f"t{i}" for i in range(60)], size=16)
+        choice = rng.integers(0, 60, (9, 12))
+        scene = BuildScene(choice, rng.uniform(0, 255, (9, 12, 3)), tiles, hold=0.5)
+        states = list(scene.states())
+        first = scene.render(states[0])
+        np.testing.assert_array_equal(np.asarray(first)[100:200, 100:200],
+                                      np.asarray(scene.wall)[100:200, 100:200])
+        last = scene.render(states[-1])
+        np.testing.assert_array_equal(np.asarray(last.crop(scene.rect))[40:-40, 40:-40],
+                                      np.asarray(scene.final_styled)[40:-40, 40:-40])
+        self.assertEqual(set(scene.order.tolist()), set(range(9 * 12)))   # every cell flies once
 
 
 if __name__ == "__main__":
